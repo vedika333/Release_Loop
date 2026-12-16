@@ -68,6 +68,7 @@ permissions:
   scopes:
     - read:graph:issue:jira
     - read:graph:version:jira
+    - read:jira-work
 
 app:
   runtime:
