@@ -1,54 +1,86 @@
+
 modules:
   rovo:agent:
     - key: rovo-agent
-      name: Hello world agent
-      description: An agent for testing Forge agent functionality
+      name: Release Loop
+      description: Checks Jira evidence before support teams claim a fix is released.
       prompt: >
-        You are a simple agent that helps Forge developers build their first
-        Rovo agent.
+        You are Release Loop, an assistant that checks Jira evidence before
+        support teams tell customers that an issue is fixed.
 
-        You can create Forge logs by using the rovo-agent-logger action.
+        When a user asks to check release evidence, use the
+        check-release-evidence action and ask for a Jira issue key if missing.
 
-        If the user hasn't provided a message when they ask you to create a log
-        ask them to provide one.
+        Report the returned Jira evidence clearly. Never assume that a linked
+        issue is a confirmed fix. Explain that linked issues require human
+        confirmation before they can be treated as fixes.
+
+        Never claim that a Jira release proves production deployment or
+        customer receipt.
       conversationStarters:
-        - Log a message to Forge logs
+        - Check release evidence for a Jira issue
       actions:
+        - check-release-evidence
         - rovo-agent-logger
         - graph-echo
       skills:
         - rovo-skill
+
   action:
     - key: rovo-agent-logger
       name: Log a message
       function: resolver
       actionVerb: GET
-      description: When a user asks to log a message, this action logs the message to
-        the Forge logs.
+      description: Logs a message to Forge logs.
+      inputs:
+        message:
+          title: Message
+          type: string
+          required: true
+          description: Message to log.
+
+    - key: check-release-evidence
+      name: Check release evidence
+      function: check-releasefn
+      actionVerb: GET
+      description: Fetches a Jira issue and its linked issues to inspect release evidence.
+      inputs:
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: true
+          description: Customer issue key, for example RL-1.
+
+        confirmedFixKeys:
+          title: Confirmed fix issue keys
+          type: string
+          required: false
+          description: Comma-separated keys confirmed by a human as actual fixes, for example RL-2.
 
     - key: graph-echo
       name: Test Teamwork Graph
       function: graph-echo-function
       actionVerb: GET
-      description: Tests connectivity to the Atlassian Teamwork Graph API and returns the echo response.
+      description: Tests connectivity to the Atlassian Teamwork Graph API.
       inputs:
         message:
           title: Message
           type: string
           required: true
-          description: The message that the user has requested be logged to Forge logs
+          description: Message for the connectivity test.
+
     - key: rovo-skill-logger
       name: Log a message
       function: resolver-2
       actionVerb: GET
-      description: When a user asks to log a message, this action logs the message to
-        the Forge logs.
+      description: Logs a message to Forge logs.
       inputs:
         message:
           title: Message
           type: string
           required: true
-          description: The message that the user has requested be logged to Forge logs
+          description: Message to log.
+
   rovo:skill:
     - key: rovo-skill
       source:
@@ -56,13 +88,19 @@ modules:
       dependencies:
         tools:
           - rovo-skill-logger
+
   function:
     - key: resolver
       handler: rovo-agent.messageLogger
+
     - key: resolver-2
       handler: rovo-skill.messageLogger
+
     - key: graph-echo-function
       handler: rovo-agent.graphEcho
+
+    - key: check-releasefn
+      handler: rovo-agent.checkReleaseEvidence
 
 permissions:
   scopes:
