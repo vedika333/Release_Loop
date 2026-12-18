@@ -5,10 +5,37 @@ import ForgeReconciler, {
   Stack,
   SectionMessage,
   Heading,
-  Box,
-  Divider
+  Box
 } from '@forge/react';
 import { invoke, view } from '@forge/bridge';
+
+const CONTEXT_TIMEOUT_MS = 10_000;
+const INVOCATION_TIMEOUT_MS = 25_000;
+
+const withTimeout = (promise, timeoutMs, message) => {
+  let timeoutId;
+  const timeout = new Promise((resolve, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs);
+  });
+
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timeoutId));
+};
+
+const getErrorMessage = (error) => (
+  error instanceof Error ? error.message : String(error)
+);
+
+const renderFixVersions = (versions, emptyMessage) => (
+  versions?.length ? (
+    versions.map((version, index) => (
+      <Text key={`${version.name}-${index}`}>
+        {version.name}: {version.released ? 'Released' : 'Unreleased'}
+      </Text>
+    ))
+  ) : (
+    <Text>{emptyMessage}</Text>
+  )
+);
 
 const App = () => {
   const [issue, setIssue] = useState(null);
@@ -16,35 +43,66 @@ const App = () => {
   const [error, setError] = useState(null);
 
   useEffect(() => {
+    let mounted = true;
+
     const loadEvidence = async () => {
+      console.info('Release Loop: loading evidence');
+
       try {
-        const context = await view.getContext();
+        const context = await withTimeout(
+          view.getContext(),
+          CONTEXT_TIMEOUT_MS,
+          'Timed out while reading the Jira issue context. Refresh the panel and try again.'
+        );
         const issueKey = context?.extension?.issue?.key;
 
         if (!issueKey) {
           throw new Error('Could not identify the current Jira issue.');
         }
 
-        const result = await invoke('getIssueEvidence', {
-          issueKey
-        });
+        console.info('Release Loop: invoking evidence resolver', issueKey);
+        const result = await withTimeout(
+          invoke('getIssueEvidence', { issueKey }),
+          INVOCATION_TIMEOUT_MS,
+          'Timed out while fetching Jira evidence. Refresh the panel and try again.'
+        );
 
         if (!result || result.error) {
           throw new Error(
-            result?.error || 'Could not fetch release evidence.'
+            result?.error || 'The resolver returned no Jira evidence.'
           );
         }
 
-        setIssue(result);
+        if (!Array.isArray(result.linkedIssues)) {
+          throw new Error('The resolver returned an unexpected evidence response.');
+        }
+
+        console.info(
+          'Release Loop: evidence loaded',
+          issueKey,
+          result.linkedIssues.length
+        );
+        if (mounted) {
+          setIssue(result);
+        }
       } catch (err) {
-        console.error('Release Loop error:', err);
-        setError(err.message || 'Something went wrong.');
+        const message = getErrorMessage(err);
+        console.error('Release Loop error:', message, err);
+        if (mounted) {
+          setError(message || 'Could not fetch Jira evidence.');
+        }
       } finally {
-        setLoading(false);
+        if (mounted) {
+          setLoading(false);
+        }
       }
     };
 
-    loadEvidence();
+    void loadEvidence();
+
+    return () => {
+      mounted = false;
+    };
   }, []);
 
   if (loading) {
@@ -70,14 +128,17 @@ const App = () => {
     <Stack space="space.200">
       <Heading size="medium">Release Loop</Heading>
 
-      <SectionMessage appearance="info">
+      <SectionMessage appearance="information">
         <Text>Customer issue: {issue.issueKey}</Text>
       </SectionMessage>
 
-      <Text weight="bold">{issue.summary}</Text>
+      <Text weight="bold">{issue.summary || 'Summary unavailable'}</Text>
       <Text>Status: {issue.status || 'Unknown'}</Text>
 
-      <Divider />
+      <Text weight="bold">Customer issue resolution:</Text>
+      <Text>{issue.resolution || 'Not resolved'}</Text>
+      <Text weight="bold">Customer issue Fix Versions:</Text>
+      {renderFixVersions(issue.fixVersions, 'No Fix Version assigned.')}
 
       <Heading size="small">Linked Jira Issues</Heading>
 
@@ -92,7 +153,9 @@ const App = () => {
               </Text>
 
               {linked.error ? (
-                <Text color="danger">{linked.error}</Text>
+                <SectionMessage appearance="error">
+                  <Text>{linked.error}</Text>
+                </SectionMessage>
               ) : (
                 <>
                   <Text>Status: {linked.status || 'Unknown'}</Text>
@@ -102,22 +165,12 @@ const App = () => {
                   </Text>
 
                   <Text weight="bold">Fix Versions:</Text>
-
-                  {linked.fixVersions?.length ? (
-                    linked.fixVersions.map((version, index) => (
-                      <Text key={`${version.name}-${index}`}>
-                        {version.name} — {
-                          version.released ? 'Released' : 'Unreleased'
-                        }
-                      </Text>
-                    ))
-                  ) : (
-                    <Text>No Fix Version assigned.</Text>
+                  {renderFixVersions(
+                    linked.fixVersions,
+                    'No Fix Version assigned.'
                   )}
                 </>
               )}
-
-              <Divider />
             </Stack>
           </Box>
         ))
@@ -133,8 +186,4 @@ const App = () => {
   );
 };
 
-ForgeReconciler.render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
-);
+ForgeReconciler.render(<App />);
