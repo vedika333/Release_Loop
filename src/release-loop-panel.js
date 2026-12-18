@@ -1,0 +1,1 @@
+export { handler } from './resolvers/release-loop-panel';

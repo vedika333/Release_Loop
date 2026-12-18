@@ -1,4 +1,3 @@
-
 modules:
   rovo:agent:
     - key: rovo-agent
@@ -15,8 +14,8 @@ modules:
         issue is a confirmed fix. Explain that linked issues require human
         confirmation before they can be treated as fixes.
 
-        Never claim that a Jira release proves production deployment or
-        customer receipt.
+        Never claim that a Jira release proves production deployment or customer
+        receipt.
       conversationStarters:
         - Check release evidence for a Jira issue
       actions:
@@ -55,7 +54,8 @@ modules:
           title: Confirmed fix issue keys
           type: string
           required: false
-          description: Comma-separated keys confirmed by a human as actual fixes, for example RL-2.
+          description: Comma-separated keys confirmed by a human as actual fixes, for
+            example RL-2.
 
     - key: graph-echo
       name: Test Teamwork Graph
@@ -88,6 +88,14 @@ modules:
       dependencies:
         tools:
           - rovo-skill-logger
+  jira:issuePanel:
+    - key: release-loop-panel
+      resource: release-loop-panel/entry
+      resolver:
+        function: resolver-3
+      render: native
+      title: Release Loop
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
 
   function:
     - key: resolver
@@ -101,6 +109,13 @@ modules:
 
     - key: check-releasefn
       handler: rovo-agent.checkReleaseEvidence
+    - key: resolver-3
+      handler: release-loop-panel.handler
+resources:
+  - key: release-loop-panel
+    path: src/frontend/release-loop-panel
+    entry:
+      entry: release-loop-panel.jsx
 
 permissions:
   scopes:
