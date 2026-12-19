@@ -12,7 +12,9 @@ modules:
 
         Report the returned Jira evidence clearly. Never assume that a linked
         issue is a confirmed fix. Explain that linked issues require human
-        confirmation before they can be treated as fixes.
+        confirmation before they can be treated as fixes. Only pass issue keys
+        in confirmedFixKeys when the user explicitly confirms those specific
+        linked issues as actual fixes; otherwise leave the input empty.
 
         Never claim that a Jira release proves production deployment or customer
         receipt.
@@ -48,26 +50,26 @@ modules:
           title: Jira issue key
           type: string
           required: true
-          description: Customer issue key, for example RL-1.
+          description: Customer issue key, for example ABC-123.
 
         confirmedFixKeys:
           title: Confirmed fix issue keys
           type: string
           required: false
           description: Comma-separated keys confirmed by a human as actual fixes, for
-            example RL-2.
+            example ABC-124.
 
     - key: graph-echo
       name: Test Teamwork Graph
       function: graph-echo-function
       actionVerb: GET
-      description: Tests connectivity to the Atlassian Teamwork Graph API.
+      description: Tests Jira issue access for the supplied issue key.
       inputs:
-        message:
-          title: Message
+        issueKey:
+          title: Jira issue key
           type: string
           required: true
-          description: Message for the connectivity test.
+          description: Jira issue key to inspect.
 
     - key: rovo-skill-logger
       name: Log a message
@@ -96,10 +98,19 @@ modules:
       render: native
       title: Release Loop
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  jira:projectPage:
+    - key: release-callbacks-page
+      resource: release-callbacks/entry
+      resolver:
+        function: callbacksfn
+      render: native
+      title: Release Callbacks
 
   function:
     - key: resolver
       handler: rovo-agent.messageLogger
+    - key: callbacksfn
+      handler: release-callbacks-entry.handler
 
     - key: resolver-2
       handler: rovo-skill.messageLogger
@@ -117,13 +128,26 @@ resources:
     entry:
       entry: release-loop-panel.jsx
 
+  - key: release-callbacks
+    path: src/frontend/release-callbacks
+    entry:
+      entry: release-callbacks.jsx
+
 permissions:
   scopes:
     - read:graph:issue:jira
     - read:graph:version:jira
     - read:jira-work
+    - storage:app
 
 app:
+  rovo:
+    tag: rel-loop
+    description: Confirm Jira fix evidence and identify customer follow-ups.
+    keywords:
+      - release
+      - callbacks
+      - fix-evidence
   runtime:
     name: nodejs24.x
     memoryMB: 256

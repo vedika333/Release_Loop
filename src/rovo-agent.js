@@ -1,15 +1,23 @@
 
 import api, { route } from '@forge/api';
+import { calculateVerdict } from './release-verdict.mjs';
 
 export function messageLogger(payload) {
   console.log(`Logging message: ${payload.message}`);
 }
 
 // Existing diagnostic: keep this until the new action is tested.
-export async function graphEcho() {
+export async function graphEcho(payload) {
+  const issueKey = typeof payload?.issueKey === 'string'
+    ? payload.issueKey.trim().toUpperCase()
+    : '';
+  if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey)) {
+    return { success: false, error: 'Enter a valid Jira issue key.' };
+  }
+
   try {
     const response = await api.asUser().requestJira(
-      route`/rest/api/3/issue/MOBL-55?fields=summary,status,issuetype,assignee,reporter,description,created,duedate,resolutiondate,fixVersions`,
+      route`/rest/api/3/issue/${issueKey}?fields=summary,status,issuetype,assignee,reporter,description,created,duedate,resolutiondate,fixVersions`,
       {
         headers: { Accept: 'application/json' },
       }
@@ -51,12 +59,17 @@ export async function graphEcho() {
 // New Release Loop action: fetch a customer issue and its linked issues.
 
 export async function checkReleaseEvidence(payload) {
-  const issueKey = payload.issueKey?.trim().toUpperCase();
+  const issueKey = typeof payload?.issueKey === 'string'
+    ? payload.issueKey.trim().toUpperCase()
+    : '';
 
-  const confirmedFixKeys = (payload.confirmedFixKeys ?? '')
+  const confirmedFixKeys = (typeof payload?.confirmedFixKeys === 'string'
+    ? payload.confirmedFixKeys
+    : '')
     .split(',')
     .map(key => key.trim().toUpperCase())
     .filter(Boolean);
+  const uniqueConfirmedFixKeys = [...new Set(confirmedFixKeys)];
 
   if (!issueKey || !/^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey)) {
     return { success: false, error: 'Enter a valid Jira issue key.' };
@@ -79,21 +92,16 @@ export async function checkReleaseEvidence(payload) {
     const issue = await response.json();
     const fields = issue.fields;
 
-    const linkedKeys = [
-      ...new Set((fields.issuelinks ?? []).map(link =>
-        (link.inwardIssue ?? link.outwardIssue)?.key
-      ).filter(Boolean))
-    ];
-
-    const linkedIssues = (fields.issuelinks ?? []).map(link => {
+    const linkedIssues = (fields.issuelinks ?? []).flatMap(link => {
       const linked = link.inwardIssue ?? link.outwardIssue;
-
+      if (!linked?.key) return [];
       return {
-        key: linked?.key ?? null,
+        key: linked.key,
         summary: linked?.fields?.summary ?? null,
         linkType: link.type?.name ?? null,
       };
     });
+    const linkedKeys = new Set(linkedIssues.map(link => link.key));
 
     const customerIssue = {
       key: issue.key,
@@ -106,19 +114,17 @@ export async function checkReleaseEvidence(payload) {
       })) ?? [],
     };
 
-    if (confirmedFixKeys.length === 0) {
+    if (uniqueConfirmedFixKeys.length === 0) {
+      const verdict = calculateVerdict([]);
       return {
         success: true,
-        verdict: 'Unverified',
-        reason: 'No linked issues have been confirmed as actual fixes by a human.',
+        ...verdict,
         customerIssue,
         linkedIssues,
       };
     }
 
-    const invalidKeys = confirmedFixKeys.filter(
-      key => !linkedKeys.includes(key)
-    );
+    const invalidKeys = uniqueConfirmedFixKeys.filter(key => !linkedKeys.has(key));
 
     if (invalidKeys.length > 0) {
       return {
@@ -133,68 +139,43 @@ export async function checkReleaseEvidence(payload) {
 
     const fixEvidence = [];
 
-    for (const key of confirmedFixKeys) {
+    for (const key of uniqueConfirmedFixKeys) {
       const fixResponse = await api.asUser().requestJira(
         route`/rest/api/3/issue/${key}?fields=summary,status,issuetype,fixVersions,resolution`,
         { headers: { Accept: 'application/json' } }
       );
 
       if (!fixResponse.ok) {
-        return {
-          success: true,
-          verdict: 'Unverified',
-          reason: `Could not verify Jira evidence for ${key}.`,
-          customerIssue,
-          linkedIssues,
-        };
+        fixEvidence.push({
+          key,
+          error: `Jira issue lookup failed (HTTP ${fixResponse.status}): ${await fixResponse.text()}`,
+        });
+        continue;
       }
 
       const fix = await fixResponse.json();
       const fixFields = fix.fields;
-
-      const status = fixFields.status?.name ?? 'Unknown';
-      const complete = ['done', 'resolved', 'closed'].includes(
-        status.toLowerCase()
-      );
-
-      const versions = (fixFields.fixVersions ?? []).map(v => ({
+      const versions = (fixFields?.fixVersions ?? []).map(v => ({
         name: v.name,
-        released: v.released,
-        releaseDate: v.releaseDate,
+        released: v.released === true,
+        releaseDate: v.releaseDate ?? null,
       }));
-
-      const released = complete && versions.some(v => v.released === true);
 
       fixEvidence.push({
         key: fix.key,
-        summary: fixFields.summary,
-        status,
-        complete,
+        summary: fixFields?.summary ?? null,
+        status: fixFields?.status?.name ?? 'Unknown',
+        statusCategory: fixFields?.status?.statusCategory?.key ?? null,
+        resolution: fixFields?.resolution?.name ?? null,
         fixVersions: versions,
-        released,
       });
     }
 
-    const releasedCount = fixEvidence.filter(f => f.released).length;
-
-    let verdict;
-    let reason;
-
-    if (releasedCount === fixEvidence.length) {
-      verdict = 'Fix Released';
-      reason = 'All human-confirmed fixes are complete and assigned to released versions.';
-    } else if (releasedCount > 0) {
-      verdict = 'Partial';
-      reason = 'Some confirmed fixes are released, while others are not.';
-    } else {
-      verdict = 'Not Released';
-      reason = 'No confirmed fix has evidence of completion in a released version.';
-    }
+    const verdict = calculateVerdict(fixEvidence);
 
     return {
       success: true,
-      verdict,
-      reason,
+      ...verdict,
       customerIssue,
       linkedIssues,
       confirmedFixes: fixEvidence,
