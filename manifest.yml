@@ -106,11 +106,32 @@ modules:
       render: native
       title: Release Callbacks
 
+  sql:
+    - key: release-loop-db
+      engine: mysql
+
+  consumer:
+    - key: release-loop-sql-migration-consumer
+      queue: rl-sql-migrations
+      function: rl-sql-migrate
+
+  trigger:
+    - key: release-loop-sql-migration-trigger
+      function: rl-sql-enqueue
+      events:
+        - avi:forge:installed:app
+        - avi:forge:upgraded:app
+
   function:
     - key: resolver
       handler: rovo-agent.messageLogger
     - key: callbacksfn
       handler: release-callbacks-entry.handler
+    - key: rl-sql-enqueue
+      handler: release-evidence-schema.enqueueEvidenceSchemaMigration
+    - key: rl-sql-migrate
+      handler: release-evidence-schema.runEvidenceSchemaMigration
+      timeoutSeconds: 900
 
     - key: resolver-2
       handler: rovo-skill.messageLogger

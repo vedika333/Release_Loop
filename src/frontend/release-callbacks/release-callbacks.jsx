@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import ForgeReconciler, {
   Box,
   Button,
+  Checkbox,
   Heading,
   SectionMessage,
   Spinner,
@@ -18,6 +19,9 @@ const App = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [confirmationError, setConfirmationError] = useState('');
+  const [classificationError, setClassificationError] = useState('');
+  const [selectedIssueTypeIds, setSelectedIssueTypeIds] = useState([]);
+  const [savingClassification, setSavingClassification] = useState(false);
   const [updating, setUpdating] = useState('');
 
   const loadData = useCallback(async () => {
@@ -29,6 +33,7 @@ const App = () => {
         throw new Error(result?.error || 'The resolver returned no callback data.');
       }
       setData(result);
+      setSelectedIssueTypeIds(result.selectedIssueTypeIds || []);
     } catch (loadError) {
       setError(getErrorMessage(loadError));
     } finally {
@@ -61,6 +66,32 @@ const App = () => {
     }
   };
 
+  const saveClassification = async () => {
+    setSavingClassification(true);
+    setClassificationError('');
+    try {
+      const result = await invoke('setCustomerIssueTypes', {
+        issueTypeIds: selectedIssueTypeIds,
+      });
+      if (!result || result.error) {
+        throw new Error(result?.error || 'Could not save customer issue classification.');
+      }
+      await loadData();
+    } catch (saveError) {
+      setClassificationError(getErrorMessage(saveError));
+    } finally {
+      setSavingClassification(false);
+    }
+  };
+
+  const toggleIssueType = (issueTypeId, checked) => {
+    setSelectedIssueTypeIds((current) => {
+      if (checked) return current.includes(issueTypeId) ? current : [...current, issueTypeId];
+      return current.filter((id) => id !== issueTypeId);
+    });
+    setClassificationError('');
+  };
+
   const renderIssue = (issue, ready) => (
     <SectionMessage
       key={issue.key}
@@ -68,6 +99,7 @@ const App = () => {
     >
       <Stack space="space.200">
         <Heading size="small">{issue.key}: {issue.summary}</Heading>
+        <Text>Customer issue type: {issue.issueType}</Text>
         <Text>Customer issue status: {issue.status}</Text>
         <Text>Verdict: {issue.verdict}</Text>
 
@@ -181,10 +213,52 @@ const App = () => {
           <Text>{confirmationError}</Text>
         </SectionMessage>
       )}
+      {classificationError && (
+        <SectionMessage appearance="error">
+          <Text>{classificationError}</Text>
+        </SectionMessage>
+      )}
 
       <Button onClick={() => loadData()} isDisabled={loading}>
         {loading ? 'Refreshing...' : 'Refresh'}
       </Button>
+
+      <Heading size="medium">Customer Issue Classification</Heading>
+      <Text>
+        Select the Jira issue types used for customer-reported issues in this
+        project. Other issue types will only appear as linked engineering fixes.
+      </Text>
+      {data?.availableIssueTypes?.length ? (
+        <Stack space="space.100">
+          {data.availableIssueTypes.map((issueType) => (
+            <Checkbox
+              key={issueType.id}
+              value={issueType.id}
+              label={issueType.name}
+              isChecked={selectedIssueTypeIds.includes(issueType.id)}
+              onChange={(event) =>
+                toggleIssueType(issueType.id, event.target.checked === true)
+              }
+            />
+          ))}
+        </Stack>
+      ) : (
+        <Text>No Jira issue types were found in this project.</Text>
+      )}
+      <Button
+        onClick={() => saveClassification()}
+        isDisabled={savingClassification || loading}
+      >
+        {savingClassification ? 'Saving classification...' : 'Save customer issue types'}
+      </Button>
+      {data?.classificationRequired && (
+        <SectionMessage appearance="information">
+          <Text>
+            Choose and save at least one issue type to classify customer-reported
+            issues. No primary issue entries are shown until classification is set.
+          </Text>
+        </SectionMessage>
+      )}
 
       <Heading size="medium">Released Versions</Heading>
       {data?.releasedVersions?.length ? (

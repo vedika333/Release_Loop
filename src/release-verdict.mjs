@@ -38,13 +38,62 @@ export function deduplicateSearchIssues(issues) {
   return Array.from(unique.values());
 }
 
-function describePendingFix(fix) {
+export function getLinkedIssues(issue) {
+  const seen = new Set();
+  return (issue.fields?.issuelinks || []).flatMap((link) => {
+    const linked = link.inwardIssue || link.outwardIssue;
+    if (!linked?.key || seen.has(linked.key)) return [];
+    seen.add(linked.key);
+    return [{
+      key: linked.key,
+      linkType: link.type?.name || 'Unknown link type',
+    }];
+  });
+}
+
+export function filterCustomerIssues(issues, selectedIssueTypeIds) {
+  const selectedIds = new Set(
+    (selectedIssueTypeIds || []).map((id) => String(id))
+  );
+  return issues.filter((issue) =>
+    selectedIds.has(String(issue.fields?.issuetype?.id ?? ''))
+  );
+}
+
+function describePendingFix(fix, requireCompletionAttestation) {
   if (fix.error) return `${fix.key}: required Jira evidence could not be accessed.`;
 
+  if (requireCompletionAttestation) {
+    const attestationStatus = fix.completionAttestationStatus || 'missing';
+    if (attestationStatus === 'missing') {
+      return `${fix.key}: no active Release Loop completion attestation exists.`;
+    }
+    if (attestationStatus === 'revoked') {
+      return `${fix.key}: its Release Loop completion attestation was revoked.`;
+    }
+    if (attestationStatus === 'stale') {
+      return `${fix.key}: Jira issue data changed after approval; completion must be re-attested.`;
+    }
+    if (attestationStatus === 'invalid') {
+      return `${fix.key}: its Release Loop completion attestation is invalid.`;
+    }
+    if (attestationStatus === 'unavailable') {
+      return `${fix.key}: Release Loop completion evidence could not be accessed.`;
+    }
+    if (attestationStatus !== 'active') {
+      return `${fix.key}: its Release Loop completion attestation could not be verified.`;
+    }
+  }
+
   const resolution = fix.resolution?.trim();
+  const resolutionIsUnset = !resolution ||
+    ['not set', 'unresolved', 'none'].includes(resolution.toLowerCase());
+  if (resolutionIsUnset && !requireCompletionAttestation) {
+    return `${fix.key}: Resolution is not set; a Done status alone is not sufficient successful-completion evidence.`;
+  }
   const normalizedResolution = resolution?.toLowerCase();
-  if (!SUCCESSFUL_RESOLUTIONS.has(normalizedResolution)) {
-    return `${fix.key}: resolution is ${resolution || 'not set'} and does not confirm a successful fix.`;
+  if (!resolutionIsUnset && !SUCCESSFUL_RESOLUTIONS.has(normalizedResolution)) {
+    return `${fix.key}: resolution "${resolution}" does not confirm a successful fix.`;
   }
   if (fix.statusCategory !== 'done') {
     return `${fix.key}: status is ${fix.status || 'unknown'}; it is not in the Done status category.`;
@@ -55,7 +104,10 @@ function describePendingFix(fix) {
   return null;
 }
 
-export function calculateVerdict(confirmedFixes) {
+export function calculateVerdict(
+  confirmedFixes,
+  { requireCompletionAttestation = false } = {}
+) {
   if (confirmedFixes.length === 0) {
     return {
       verdict: 'Unverified',
@@ -63,7 +115,13 @@ export function calculateVerdict(confirmedFixes) {
     };
   }
 
-  const inaccessible = confirmedFixes.filter((fix) => fix.error);
+  const inaccessible = confirmedFixes.filter((fix) =>
+    fix.error ||
+    (
+      requireCompletionAttestation &&
+      fix.completionAttestationStatus === 'unavailable'
+    )
+  );
   if (inaccessible.length > 0) {
     return {
       verdict: 'Unverified',
@@ -73,11 +131,22 @@ export function calculateVerdict(confirmedFixes) {
 
   const releasedFixes = confirmedFixes.filter((fix) =>
     fix.statusCategory === 'done' &&
-    SUCCESSFUL_RESOLUTIONS.has(fix.resolution?.trim().toLowerCase()) &&
+    (
+      requireCompletionAttestation
+        ? (
+          fix.completionAttestationStatus === 'active' &&
+          (
+            !fix.resolution?.trim() ||
+            ['not set', 'unresolved', 'none'].includes(fix.resolution.trim().toLowerCase()) ||
+            SUCCESSFUL_RESOLUTIONS.has(fix.resolution.trim().toLowerCase())
+          )
+        )
+        : SUCCESSFUL_RESOLUTIONS.has(fix.resolution?.trim().toLowerCase())
+    ) &&
     (fix.fixVersions || []).some((version) => version.released === true)
   );
   const pendingReasons = confirmedFixes
-    .map(describePendingFix)
+    .map((fix) => describePendingFix(fix, requireCompletionAttestation))
     .filter(Boolean);
 
   if (releasedFixes.length === confirmedFixes.length) {
@@ -98,6 +167,20 @@ export function calculateVerdict(confirmedFixes) {
     return {
       verdict: 'Partial',
       reason: `Released fixes: ${releasedFixes.map((fix) => fix.key).join(', ')}. Pending evidence: ${pendingReasons.join(' ')}`,
+    };
+  }
+
+  if (
+    requireCompletionAttestation &&
+    confirmedFixes.some((fix) =>
+      ['missing', 'stale', 'invalid'].includes(
+        fix.completionAttestationStatus || 'missing'
+      )
+    )
+  ) {
+    return {
+      verdict: 'Unverified',
+      reason: pendingReasons.join(' '),
     };
   }
 
