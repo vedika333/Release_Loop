@@ -408,6 +408,7 @@ function seedActiveSqlAttestation() {
     confirmationEpochId: state.confirmation_epoch_id,
     completionEpochId: state.completion_epoch_id,
     evidenceReference: 'https://example.test/change/123',
+    evidenceExplanation: 'QA verified the fix in the staging environment.',
     jiraSnapshot: {
       statusId: 'done',
       statusCategoryKey: 'done',
@@ -427,6 +428,29 @@ function seedActiveSqlAttestation() {
 function seedRevokedSqlAttestation() {
   seedSqlConfirmedState();
   const state = mockState.sql.get(pairKey('RL', '10001', '10002'));
+  const approvalEvent = createEvidenceEvent({
+    eventType: 'COMPLETION_APPROVED',
+    projectKey: 'RL',
+    customerIssueId: '10001',
+    customerIssueKey: 'RL-1',
+    fixIssueId: '10002',
+    fixIssueKey: 'RL-2',
+    actorAccountId: 'admin-1',
+    confirmationEpochId: state.confirmation_epoch_id,
+    completionEpochId: state.completion_epoch_id,
+    evidenceReference: 'https://example.test/change/123',
+    evidenceExplanation: 'QA verified the fix in the staging environment.',
+    jiraSnapshot: {
+      statusId: 'done',
+      statusCategoryKey: 'done',
+      resolutionId: null,
+      fixVersionIds: ['200'],
+      matchingIssueLinks: [{ id: 'link-1', typeId: 'link-type-1' }],
+      fixChangelogWatermark: null,
+      customerChangelogWatermark: null,
+    },
+  });
+  const approvalEventKey = addEvidenceEvent(approvalEvent);
   state.completion_epoch_id = '33333333-3333-4333-8333-333333333333';
   const event = createEvidenceEvent({
     eventType: 'COMPLETION_REVOKED',
@@ -438,7 +462,8 @@ function seedRevokedSqlAttestation() {
     actorAccountId: 'admin-1',
     confirmationEpochId: state.confirmation_epoch_id,
     completionEpochId: state.completion_epoch_id,
-    revokesApprovalEventId: '44444444-4444-4444-8444-444444444444',
+    previousEventKey: approvalEventKey,
+    revokesApprovalEventId: approvalEvent.eventId,
     reason: 'Approval withdrawn.',
   });
   state.latest_event_key = addEvidenceEvent(event);
@@ -713,6 +738,37 @@ test('getCallbackData only counts a current active SQL attestation and permits n
   assert.equal(result.customerIssues[0].verdict, 'Fix Released');
   assert.equal(result.customerIssues[0].fixes[0].completionAttestationStatus, 'active');
   assert.equal(result.customerIssues[0].fixes[0].resolution, null);
+  assert.equal(
+    result.customerIssues[0].fixes[0].completionEvidenceReference,
+    'https://example.test/change/123'
+  );
+  assert.equal(
+    result.customerIssues[0].fixes[0].completionEvidenceExplanation,
+    'QA verified the fix in the staging environment.'
+  );
+  assert.equal(result.customerIssues[0].fixes[0].completionApprovedBy, 'admin-1');
+  assert.ok(result.customerIssues[0].fixes[0].completionApprovedAt);
+  assert.deepEqual(result.completionAttestationPermission, {
+    canManage: true,
+    status: 'allowed',
+  });
+});
+
+test('getCallbackData reports denied or unverifiable admin permission without hiding evidence', async () => {
+  seedActiveSqlAttestation();
+  mockState.permission = false;
+  const denied = await invoke('getCallbackData', {});
+  assert.deepEqual(denied.completionAttestationPermission, {
+    canManage: false,
+    status: 'denied',
+  });
+  assert.equal(denied.customerIssues[0].fixes[0].completionAttestationStatus, 'active');
+
+  mockState.permissionFailure = true;
+  const unavailable = await invoke('getCallbackData', {});
+  assert.equal(unavailable.completionAttestationPermission.canManage, false);
+  assert.equal(unavailable.completionAttestationPermission.status, 'unavailable');
+  assert.equal(unavailable.customerIssues[0].fixes[0].completionAttestationStatus, 'active');
 });
 
 test('getCallbackData migrates legacy KVS attestations without losing their approval event', async () => {
@@ -736,6 +792,15 @@ test('getCallbackData marks missing and revoked attestations as not released evi
   const revoked = await invoke('getCallbackData', {});
   assert.equal(revoked.customerIssues[0].verdict, 'Not Released');
   assert.equal(revoked.customerIssues[0].fixes[0].completionAttestationStatus, 'revoked');
+  assert.equal(
+    revoked.customerIssues[0].fixes[0].completionRevocationReason,
+    'Approval withdrawn.'
+  );
+  assert.equal(revoked.customerIssues[0].fixes[0].completionRevokedBy, 'admin-1');
+  assert.equal(
+    revoked.customerIssues[0].fixes[0].completionEvidenceReference,
+    'https://example.test/change/123'
+  );
 });
 
 test('getCallbackData requires re-attestation after Jira status or Fix Version changes', async () => {

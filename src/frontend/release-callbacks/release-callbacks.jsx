@@ -4,9 +4,12 @@ import ForgeReconciler, {
   Button,
   Checkbox,
   Heading,
+  Label,
   SectionMessage,
   Spinner,
   Stack,
+  TextArea,
+  Textfield,
   Text,
 } from '@forge/react';
 import { invoke } from '@forge/bridge';
@@ -14,15 +17,32 @@ import { invoke } from '@forge/bridge';
 const getErrorMessage = (error) =>
   error instanceof Error ? error.message : String(error);
 
+const getCompletionStatusLabel = (status) => {
+  const labels = {
+    active: 'Approved and current',
+    stale: 'Stale - Jira issue or link data changed; re-attestation is required',
+    missing: 'Not approved',
+    revoked: 'Revoked',
+    invalid: 'Invalid - manual review is required',
+    unavailable: 'Unable to verify',
+  };
+  return labels[status] || 'Unable to verify';
+};
+
 const App = () => {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [confirmationError, setConfirmationError] = useState('');
+  const [completionError, setCompletionError] = useState('');
+  const [completionSuccess, setCompletionSuccess] = useState('');
+  const [completionNoticeAppearance, setCompletionNoticeAppearance] = useState('confirmation');
   const [classificationError, setClassificationError] = useState('');
   const [selectedIssueTypeIds, setSelectedIssueTypeIds] = useState([]);
+  const [completionInputs, setCompletionInputs] = useState({});
   const [savingClassification, setSavingClassification] = useState(false);
   const [updating, setUpdating] = useState('');
+  const [completionUpdating, setCompletionUpdating] = useState('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -34,8 +54,10 @@ const App = () => {
       }
       setData(result);
       setSelectedIssueTypeIds(result.selectedIssueTypeIds || []);
+      return true;
     } catch (loadError) {
       setError(getErrorMessage(loadError));
+      return false;
     } finally {
       setLoading(false);
     }
@@ -66,6 +88,76 @@ const App = () => {
     }
   };
 
+  const updateCompletionInput = (actionKey, field, value) => {
+    setCompletionInputs((current) => ({
+      ...current,
+      [actionKey]: {
+        ...current[actionKey],
+        [field]: value,
+      },
+    }));
+    setCompletionError('');
+    setCompletionSuccess('');
+    setCompletionNoticeAppearance('confirmation');
+  };
+
+  const updateCompletionAttestation = async (issue, fix, revoke = false) => {
+    const actionKey = `${issue.key}:${fix.key}`;
+    const input = completionInputs[actionKey] || {};
+    const evidenceReference = input.evidenceReference?.trim() || '';
+    const evidenceExplanation = input.evidenceExplanation?.trim() || '';
+    const reason = input.revocationReason?.trim() || '';
+
+    if (revoke && !reason) {
+      setCompletionError('Provide a reason before revoking completion approval.');
+      return;
+    }
+    if (!revoke && !evidenceReference && !evidenceExplanation) {
+      setCompletionError('Provide an evidence reference or explanation before approving completion.');
+      return;
+    }
+
+    setCompletionUpdating(actionKey);
+    setCompletionError('');
+    setCompletionSuccess('');
+    try {
+      const result = await invoke(
+        revoke ? 'revokeCompletionAttestation' : 'setCompletionAttestation',
+        revoke
+          ? {
+            customerIssueKey: issue.key,
+            fixIssueKey: fix.key,
+            reason,
+          }
+          : {
+            customerIssueKey: issue.key,
+            fixIssueKey: fix.key,
+            evidenceReference,
+            evidenceExplanation,
+          }
+      );
+      if (!result || result.error || result.ok !== true) {
+        throw new Error(
+          result?.error ||
+          `Could not ${revoke ? 'revoke' : 'approve'} completion evidence.`
+        );
+      }
+
+      const refreshed = await loadData();
+      setCompletionNoticeAppearance(refreshed ? 'confirmation' : 'warning');
+      setCompletionSuccess(refreshed
+        ? `Completion ${revoke ? 'approval revoked' : 'approved'} for ${fix.key}.`
+        : 'The resolver reported the update saved, but the latest evidence could not be refreshed. Refresh before relying on this status.');
+    } catch (updateError) {
+      const message = getErrorMessage(updateError);
+      setCompletionError(message);
+      await loadData();
+      setCompletionError(message);
+    } finally {
+      setCompletionUpdating('');
+    }
+  };
+
   const saveClassification = async () => {
     setSavingClassification(true);
     setClassificationError('');
@@ -92,6 +184,8 @@ const App = () => {
     setClassificationError('');
   };
 
+  const canManageCompletion = data?.completionAttestationPermission?.canManage === true;
+  const permissionStatus = data?.completionAttestationPermission?.status;
   const renderIssue = (issue, ready) => (
     <SectionMessage
       key={issue.key}
@@ -101,7 +195,9 @@ const App = () => {
         <Heading size="small">{issue.key}: {issue.summary}</Heading>
         <Text>Customer issue type: {issue.issueType}</Text>
         <Text>Customer issue status: {issue.status}</Text>
-        <Text>Verdict: {issue.verdict}</Text>
+        <Text>
+          Verdict: {issue.verdict === 'Fix Released' ? 'Released' : issue.verdict}
+        </Text>
 
         {ready && (
           <>
@@ -123,6 +219,9 @@ const App = () => {
         ) : (
           issue.fixes.map((fix) => {
             const actionKey = `${issue.key}:${fix.key}`;
+            const attestationStatus = fix.completionAttestationStatus || 'missing';
+            const canEditCompletion = canManageCompletion &&
+              ['active', 'stale', 'missing', 'revoked'].includes(attestationStatus);
             return (
               <Box key={fix.key}>
                 <Stack space="space.100">
@@ -145,9 +244,131 @@ const App = () => {
                       </Text>
                     </>
                   )}
+                  {fix.confirmed && (
+                    <Stack space="space.100">
+                      <Text>
+                        Completion attestation: {getCompletionStatusLabel(attestationStatus)}
+                      </Text>
+                      {fix.completionEvidenceReference && (
+                        <Text>Evidence reference: {fix.completionEvidenceReference}</Text>
+                      )}
+                      {fix.completionEvidenceExplanation && (
+                        <Text>Evidence explanation: {fix.completionEvidenceExplanation}</Text>
+                      )}
+                      {fix.completionEvidenceUnavailable && (
+                        <Text>
+                          The historical approval evidence could not be verified.
+                        </Text>
+                      )}
+                      {fix.completionApprovedBy && (
+                        <Text>
+                          Approved by account {fix.completionApprovedBy}
+                          {fix.completionApprovedAt
+                            ? ` on ${new Date(fix.completionApprovedAt).toLocaleString()}`
+                            : ''}
+                        </Text>
+                      )}
+                      {fix.completionRevocationReason && (
+                        <Text>
+                          Revocation reason: {fix.completionRevocationReason}
+                        </Text>
+                      )}
+                      {fix.completionRevokedBy && (
+                        <Text>
+                          Revoked by account {fix.completionRevokedBy}
+                          {fix.completionRevokedAt
+                            ? ` on ${new Date(fix.completionRevokedAt).toLocaleString()}`
+                            : ''}
+                        </Text>
+                      )}
+                      {canEditCompletion && (
+                        <>
+                          <Label labelFor={`completion-reference-${actionKey}`}>
+                            Evidence reference (optional if explanation is provided)
+                          </Label>
+                          <Textfield
+                            id={`completion-reference-${actionKey}`}
+                            name={`completion-reference-${actionKey}`}
+                            value={completionInputs[actionKey]?.evidenceReference || ''}
+                            onChange={(event) =>
+                              updateCompletionInput(
+                                actionKey,
+                                'evidenceReference',
+                                event.target.value || ''
+                              )
+                            }
+                          />
+                          <Label labelFor={`completion-explanation-${actionKey}`}>
+                            Evidence explanation (optional if reference is provided)
+                          </Label>
+                          <TextArea
+                            id={`completion-explanation-${actionKey}`}
+                            name={`completion-explanation-${actionKey}`}
+                            value={completionInputs[actionKey]?.evidenceExplanation || ''}
+                            onChange={(event) =>
+                              updateCompletionInput(
+                                actionKey,
+                                'evidenceExplanation',
+                                event.target.value || ''
+                              )
+                            }
+                          />
+                          <Button
+                            isDisabled={completionUpdating === actionKey || loading}
+                            onClick={() => updateCompletionAttestation(issue, fix)}
+                          >
+                            {completionUpdating === actionKey
+                              ? 'Saving completion...'
+                              : attestationStatus === 'active'
+                                ? 'Update completion evidence'
+                                : attestationStatus === 'stale'
+                                  ? 'Re-attest successful completion'
+                                  : 'Confirm successful completion'}
+                          </Button>
+                          {['active', 'stale'].includes(attestationStatus) && (
+                            <>
+                              <Label labelFor={`completion-revocation-reason-${actionKey}`}>
+                                Revocation reason
+                              </Label>
+                              <TextArea
+                                id={`completion-revocation-reason-${actionKey}`}
+                                name={`completion-revocation-reason-${actionKey}`}
+                                value={completionInputs[actionKey]?.revocationReason || ''}
+                                onChange={(event) =>
+                                  updateCompletionInput(
+                                    actionKey,
+                                    'revocationReason',
+                                    event.target.value || ''
+                                  )
+                                }
+                              />
+                              <Button
+                                appearance="danger"
+                                isDisabled={completionUpdating === actionKey || loading}
+                                onClick={() => updateCompletionAttestation(issue, fix, true)}
+                              >
+                                {completionUpdating === actionKey
+                                  ? 'Saving completion...'
+                                  : 'Revoke completion approval'}
+                              </Button>
+                            </>
+                          )}
+                        </>
+                      )}
+                      {canManageCompletion && !canEditCompletion && (
+                        <Text>
+                          Completion controls are disabled until the saved evidence state can be verified.
+                        </Text>
+                      )}
+                    </Stack>
+                  )}
                   <Button
                     appearance={fix.confirmed ? 'subtle' : 'default'}
-                    isDisabled={updating === actionKey}
+                    isDisabled={
+                      updating === actionKey ||
+                      completionUpdating === actionKey ||
+                      loading
+                    }
                     onClick={() => updateConfirmation(issue, fix)}
                   >
                     {updating === actionKey
@@ -213,6 +434,16 @@ const App = () => {
           <Text>{confirmationError}</Text>
         </SectionMessage>
       )}
+      {completionError && (
+        <SectionMessage appearance="error">
+          <Text>{completionError}</Text>
+        </SectionMessage>
+      )}
+      {completionSuccess && (
+        <SectionMessage appearance={completionNoticeAppearance}>
+          <Text>{completionSuccess}</Text>
+        </SectionMessage>
+      )}
       {classificationError && (
         <SectionMessage appearance="error">
           <Text>{classificationError}</Text>
@@ -222,6 +453,20 @@ const App = () => {
       <Button onClick={() => loadData()} isDisabled={loading}>
         {loading ? 'Refreshing...' : 'Refresh'}
       </Button>
+      {permissionStatus === 'denied' && (
+        <SectionMessage appearance="warning">
+          <Text>
+            Project administrator permission is required to approve or revoke completion evidence. Existing evidence remains viewable.
+          </Text>
+        </SectionMessage>
+      )}
+      {permissionStatus === 'unavailable' && (
+        <SectionMessage appearance="error">
+          <Text>
+            Project administrator permission could not be verified. Completion controls are disabled; refresh or contact a Jira administrator.
+          </Text>
+        </SectionMessage>
+      )}
 
       <Heading size="medium">Customer Issue Classification</Heading>
       <Text>

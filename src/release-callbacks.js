@@ -802,20 +802,45 @@ async function getProjectVersions(projectKey) {
 }
 
 async function assertProjectAdministrator(projectKey) {
-  const data = await requestJson(
-    route`/rest/api/3/mypermissions?projectKey=${projectKey}&permissions=ADMINISTER_PROJECTS`,
-    undefined,
-    `Jira project administrator permission lookup for ${projectKey}`
-  );
-  const havePermission = data?.permissions?.ADMINISTER_PROJECTS?.havePermission;
-
-  if (typeof havePermission !== 'boolean') {
-    throw new Error(
-      `Jira did not return a verifiable ADMINISTER_PROJECTS permission for project ${projectKey}.`
-    );
+  const permission = await getProjectAdministratorPermission(projectKey);
+  if (permission.status === 'unavailable') {
+    throw new Error(permission.error);
   }
-  if (!havePermission) {
+  if (!permission.canManage) {
     throw new Error(`Project administrator permission is required for project ${projectKey}.`);
+  }
+}
+
+async function getProjectAdministratorPermission(projectKey) {
+  try {
+    const data = await requestJson(
+      route`/rest/api/3/mypermissions?projectKey=${projectKey}&permissions=ADMINISTER_PROJECTS`,
+      undefined,
+      `Jira project administrator permission lookup for ${projectKey}`
+    );
+    const havePermission = data?.permissions?.ADMINISTER_PROJECTS?.havePermission;
+    if (typeof havePermission !== 'boolean') {
+      return {
+        canManage: false,
+        status: 'unavailable',
+        error: `Jira did not return a verifiable ADMINISTER_PROJECTS permission for project ${projectKey}.`,
+      };
+    }
+    return {
+      canManage: havePermission,
+      status: havePermission ? 'allowed' : 'denied',
+    };
+  } catch (error) {
+    console.error(
+      'Release Callbacks project administrator permission lookup failed:',
+      projectKey,
+      getErrorMessage(error)
+    );
+    return {
+      canManage: false,
+      status: 'unavailable',
+      error: getErrorMessage(error),
+    };
   }
 }
 
@@ -947,31 +972,71 @@ function isEvidenceSnapshotCurrent(snapshot, fixIssue, matchingIssueLinks) {
     ));
 }
 
-async function getCompletionAttestationStatus({
+async function getCompletionAttestationDetails({
   state,
   issuePair,
   evidenceStateReadError,
 }) {
-  if (evidenceStateReadError) return 'unavailable';
-  if (!state?.confirmed) return 'missing';
+  if (evidenceStateReadError) return { status: 'unavailable' };
+  if (!state?.confirmed) return { status: 'missing' };
 
   if (!state.completionApprovalEventId || !state.completionApprovalEventKey) {
     if (state.latestEventKey) {
       try {
         const latestEvent = await readEvidenceEventAtKey(state.latestEventKey, state);
-        if (latestEvent.eventType === 'COMPLETION_REVOKED') return 'revoked';
+        if (latestEvent.eventType === 'COMPLETION_REVOKED') {
+          let previousApproval = null;
+          if (latestEvent.previousEventKey) {
+            try {
+              const candidate = await readEvidenceEventAtKey(
+                latestEvent.previousEventKey,
+                state
+              );
+              if (
+                candidate.eventType === 'COMPLETION_APPROVED' &&
+                candidate.eventId === latestEvent.revokesApprovalEventId &&
+                candidate.confirmationEpochId === latestEvent.confirmationEpochId
+              ) {
+                previousApproval = candidate;
+              }
+            } catch (error) {
+              console.error(
+                'Release Callbacks revoked approval history lookup failed:',
+                state.projectKey,
+                state.customerIssueId,
+                state.fixIssueId,
+                getErrorMessage(error)
+              );
+            }
+          }
+          return {
+            status: 'revoked',
+            completionEvidenceReference: previousApproval?.evidenceReference,
+            completionEvidenceExplanation: previousApproval?.evidenceExplanation,
+            completionApprovedBy: previousApproval?.actorAccountId,
+            completionApprovedAt: previousApproval?.recordedAt,
+            completionEvidenceUnavailable: !previousApproval,
+            completionRevocationReason: latestEvent.reason,
+            completionRevokedBy: latestEvent.actorAccountId,
+            completionRevokedAt: latestEvent.recordedAt,
+          };
+        }
       } catch (error) {
-        return error.code === 'INVALID_EVIDENCE_EVENT' ? 'invalid' : 'unavailable';
+        return {
+          status: error.code === 'INVALID_EVIDENCE_EVENT' ? 'invalid' : 'unavailable',
+        };
       }
     }
-    return 'missing';
+    return { status: 'missing' };
   }
 
   let event;
   try {
     event = await readEvidenceEventAtKey(state.completionApprovalEventKey, state);
   } catch (error) {
-    return error.code === 'INVALID_EVIDENCE_EVENT' ? 'invalid' : 'unavailable';
+    return {
+      status: error.code === 'INVALID_EVIDENCE_EVENT' ? 'invalid' : 'unavailable',
+    };
   }
   if (
     event.eventType !== 'COMPLETION_APPROVED' ||
@@ -979,16 +1044,22 @@ async function getCompletionAttestationStatus({
     event.confirmationEpochId !== state.confirmationEpochId ||
     event.completionEpochId !== state.completionEpochId
   ) {
-    return 'invalid';
+    return { status: 'invalid' };
   }
-  if (!isEvidenceSnapshotCurrent(
-    event.jiraSnapshot,
-    issuePair.fixIssue,
-    issuePair.matchingIssueLinks
-  )) {
-    return 'stale';
-  }
-  return 'active';
+  const eventDetails = {
+    completionEvidenceReference: event.evidenceReference,
+    completionEvidenceExplanation: event.evidenceExplanation,
+    completionApprovedBy: event.actorAccountId,
+    completionApprovedAt: event.recordedAt,
+  };
+  return {
+    ...eventDetails,
+    status: isEvidenceSnapshotCurrent(
+      event.jiraSnapshot,
+      issuePair.fixIssue,
+      issuePair.matchingIssueLinks
+    ) ? 'active' : 'stale',
+  };
 }
 
 function currentFixDetails(fixIssue) {
@@ -1183,10 +1254,11 @@ resolver.define('getCallbackData', async ({ context }) => {
   if (!projectKey) return { error: 'Could not identify the current Jira project from Forge context.' };
 
   try {
-    const [issues, versions, savedIssueTypeIds] = await Promise.all([
+    const [issues, versions, savedIssueTypeIds, completionAttestationPermission] = await Promise.all([
       searchProjectIssues(projectKey),
       getProjectVersions(projectKey),
       kvs.get(CUSTOMER_TYPES_KEY(projectKey)),
+      getProjectAdministratorPermission(projectKey),
     ]);
 
     const availableIssueTypes = Array.from(new Map(
@@ -1329,7 +1401,7 @@ resolver.define('getCallbackData', async ({ context }) => {
             String(issue.id),
             String(issuePair.fixIssue.id),
           ]));
-          const completionAttestationStatus = await getCompletionAttestationStatus({
+          const completionAttestation = await getCompletionAttestationDetails({
             state,
             issuePair,
             evidenceStateReadError: pairEvidenceError || evidenceStateReadError,
@@ -1337,7 +1409,8 @@ resolver.define('getCallbackData', async ({ context }) => {
           return {
             ...currentFix,
             confirmed: state ? state.confirmed : fix.confirmed,
-            completionAttestationStatus,
+            ...completionAttestation,
+            completionAttestationStatus: completionAttestation.status,
           };
         }
       );
@@ -1367,6 +1440,7 @@ resolver.define('getCallbackData', async ({ context }) => {
       availableIssueTypes,
       selectedIssueTypeIds,
       classificationRequired: selectedIssueTypeIds.length === 0,
+      completionAttestationPermission,
       releasedVersions: (Array.isArray(versions) ? versions : [])
         .filter((version) => version.released === true)
         .map((version) => ({
