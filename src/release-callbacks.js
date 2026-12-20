@@ -1249,16 +1249,25 @@ function writeFailureMessage(step, error) {
   return `Could not complete the evidence update during ${step}. Some writes may have succeeded; verify the saved state before retrying. ${getErrorMessage(error)}`;
 }
 
-resolver.define('getCallbackData', async ({ context }) => {
-  const projectKey = resolveProjectKey(context);
-  if (!projectKey) return { error: 'Could not identify the current Jira project from Forge context.' };
+export async function getCallbackDataForProject(
+  projectKey,
+  { issueKey, includePermissionCheck = true } = {}
+) {
+  if (typeof projectKey !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(projectKey)) {
+    return { error: 'A valid Jira project key is required.' };
+  }
+  const targetIssueKey = typeof issueKey === 'string'
+    ? issueKey.trim().toUpperCase()
+    : '';
 
   try {
     const [issues, versions, savedIssueTypeIds, completionAttestationPermission] = await Promise.all([
       searchProjectIssues(projectKey),
       getProjectVersions(projectKey),
       kvs.get(CUSTOMER_TYPES_KEY(projectKey)),
-      getProjectAdministratorPermission(projectKey),
+      includePermissionCheck
+        ? getProjectAdministratorPermission(projectKey)
+        : Promise.resolve(null),
     ]);
 
     const availableIssueTypes = Array.from(new Map(
@@ -1273,7 +1282,10 @@ resolver.define('getCallbackData', async ({ context }) => {
     const selectedIssueTypeIds = Array.isArray(savedIssueTypeIds)
       ? savedIssueTypeIds.map(String)
       : [];
-    const customerIssueRecords = filterCustomerIssues(issues, selectedIssueTypeIds);
+    const classifiedCustomerIssues = filterCustomerIssues(issues, selectedIssueTypeIds);
+    const customerIssueRecords = targetIssueKey
+      ? classifiedCustomerIssues.filter((issue) => issue.key === targetIssueKey)
+      : classifiedCustomerIssues;
     const savedEvidenceStates = [];
     let evidenceStateReadError = null;
     try {
@@ -1456,6 +1468,12 @@ resolver.define('getCallbackData', async ({ context }) => {
     console.error('Release Callbacks data load failed:', projectKey, message);
     return { error: message };
   }
+}
+
+resolver.define('getCallbackData', async ({ context }) => {
+  const projectKey = resolveProjectKey(context);
+  if (!projectKey) return { error: 'Could not identify the current Jira project from Forge context.' };
+  return getCallbackDataForProject(projectKey);
 });
 
 resolver.define('setCustomerIssueTypes', async ({ context, payload }) => {

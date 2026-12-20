@@ -332,6 +332,7 @@ const {
   createEvidenceEvent,
   evidenceEventKey,
   evidenceStateKey,
+  getCallbackDataForProject,
   readCommittedEvidenceEventHistory,
 } = await import('../src/release-callbacks.js');
 
@@ -752,6 +753,22 @@ test('getCallbackData only counts a current active SQL attestation and permits n
     canManage: true,
     status: 'allowed',
   });
+});
+
+test('project evidence loader filters to one customer issue and can skip UI-only permission lookup', async () => {
+  seedActiveSqlAttestation();
+  mockState.permission = false;
+  const result = await getCallbackDataForProject('RL', {
+    issueKey: 'rl-1',
+    includePermissionCheck: false,
+  });
+
+  assert.equal(result.customerIssues.length, 1);
+  assert.equal(result.customerIssues[0].key, 'RL-1');
+  assert.equal(result.customerIssues[0].verdict, 'Fix Released');
+  assert.equal(result.customerIssues[0].fixes[0].completionAttestationStatus, 'active');
+  assert.equal(result.completionAttestationPermission, null);
+  assert.equal(mockState.permissionCalls, 0);
 });
 
 test('getCallbackData reports denied or unverifiable admin permission without hiding evidence', async () => {
