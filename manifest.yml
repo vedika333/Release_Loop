@@ -85,9 +85,9 @@ modules:
           - rovo-skill-logger
   jira:issuePanel:
     - key: release-loop-panel
-      resource: release-loop-panel/entry
+      resource: release-callbacks/entry
       resolver:
-        function: resolver-3
+        function: callbacksfn
       render: native
       title: Release Loop
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
@@ -134,14 +134,7 @@ modules:
 
     - key: check-releasefn
       handler: rovo-agent.checkReleaseEvidence
-    - key: resolver-3
-      handler: release-loop-panel.handler
 resources:
-  - key: release-loop-panel
-    path: src/frontend/release-loop-panel
-    entry:
-      entry: release-loop-panel.jsx
-
   - key: release-callbacks
     path: src/frontend/release-callbacks
     entry:

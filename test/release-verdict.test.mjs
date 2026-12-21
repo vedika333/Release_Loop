@@ -94,6 +94,45 @@ test('marks a mix of released and unreleased confirmed fixes as partial', () => 
   assert.match(result.reason, /ENG-5/);
 });
 
+test('RL-3 is Partial when RL-4 is released and approved and confirmed RL-5 is unreleased', () => {
+  const linkedFixes = [
+    {
+      ...fix('RL-4', true, { completionAttestationStatus: 'active' }),
+      confirmed: true,
+    },
+    {
+      ...fix('RL-5', false, { completionAttestationStatus: 'missing' }),
+      confirmed: true,
+    },
+  ];
+  const result = calculateVerdict(
+    linkedFixes.filter((linkedFix) => linkedFix.confirmed),
+    { requireCompletionAttestation: true }
+  );
+
+  assert.equal(result.verdict, 'Partial');
+  assert.match(result.reason, /RL-5/);
+});
+
+test('RL-3 does not count unconfirmed RL-5 when computing its verdict', () => {
+  const linkedFixes = [
+    {
+      ...fix('RL-4', true, { completionAttestationStatus: 'active' }),
+      confirmed: true,
+    },
+    {
+      ...fix('RL-5', false, { completionAttestationStatus: 'missing' }),
+      confirmed: false,
+    },
+  ];
+  const result = calculateVerdict(
+    linkedFixes.filter((linkedFix) => linkedFix.confirmed),
+    { requireCompletionAttestation: true }
+  );
+
+  assert.equal(result.verdict, 'Fix Released');
+});
+
 test('does not mark an unreleased confirmed fix as ready', () => {
   assert.equal(calculateVerdict([fix('ENG-5', false)]).verdict, 'Not Released');
 });

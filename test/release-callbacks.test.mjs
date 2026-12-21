@@ -353,6 +353,22 @@ const basePayload = {
   fixIssueKey: 'RL-2',
 };
 
+test('callbacks handler retains the legacy issue evidence resolver', async () => {
+  const result = await invoke('getIssueEvidence', { issueKey: 'rl-1' });
+
+  assert.equal(result.issueKey, 'RL-1');
+  assert.equal(result.summary, 'Summary unavailable');
+  assert.deepEqual(result.linkedIssues.map((issue) => issue.key), ['RL-2']);
+  assert.equal(result.linkedIssues[0].summary, 'Engineering fix');
+});
+
+test('getCallbackData accepts the issue panel current issue key', async () => {
+  mockState.kvs.set('release-loop:customer-issue-types:RL', ['100']);
+  const result = await invoke('getCallbackData', { issueKey: 'RL-1' });
+
+  assert.deepEqual(result.customerIssues.map((issue) => issue.key), ['RL-1']);
+});
+
 const seedLegacyConfirmation = () => {
   mockState.kvs.set('release-loop:customer-issue-types:RL', ['100']);
   mockState.kvs.set('release-loop:confirmations:RL:RL-1', ['RL-2']);

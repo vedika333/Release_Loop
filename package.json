@@ -10,6 +10,6 @@
     "react": "^18.2.0"
   },
   "scripts": {
-    "test": "node --experimental-test-module-mocks --test test/release-verdict.test.mjs test/release-callbacks.test.mjs test/rovo-agent.test.mjs"
+    "test": "node --experimental-test-module-mocks --test test/release-verdict.test.mjs test/release-callbacks.test.mjs test/release-callbacks-ui.test.mjs test/rovo-agent.test.mjs"
   }
 }

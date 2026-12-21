@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { kvs, WhereConditions } from '@forge/kvs';
 import Resolver from '@forge/resolver';
 import { sql } from '@forge/sql';
+import { registerIssueEvidenceResolver } from './resolvers/release-loop-panel.js';
 import {
   calculateVerdict,
   deduplicateSearchIssues,
@@ -11,6 +12,7 @@ import {
 } from './release-verdict.mjs';
 
 const resolver = new Resolver();
+registerIssueEvidenceResolver(resolver);
 const SEARCH_PAGE_SIZE = 100;
 const DETAIL_BATCH_SIZE = 8;
 const CUSTOMER_TYPES_KEY = (projectKey) =>
@@ -1470,10 +1472,12 @@ export async function getCallbackDataForProject(
   }
 }
 
-resolver.define('getCallbackData', async ({ context }) => {
+resolver.define('getCallbackData', async ({ context, payload }) => {
   const projectKey = resolveProjectKey(context);
   if (!projectKey) return { error: 'Could not identify the current Jira project from Forge context.' };
-  return getCallbackDataForProject(projectKey);
+  return getCallbackDataForProject(projectKey, {
+    issueKey: payload?.issueKey,
+  });
 });
 
 resolver.define('setCustomerIssueTypes', async ({ context, payload }) => {

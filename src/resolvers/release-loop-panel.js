@@ -1,8 +1,6 @@
 
 import api, { route } from '@forge/api';
-import Resolver from '@forge/resolver';
 
-const resolver = new Resolver();
 const JIRA_REQUEST_TIMEOUT_MS = 10_000;
 
 const getErrorMessage = (error) => (
@@ -29,7 +27,7 @@ const requestJiraWithTimeout = async (jiraRoute, issueKey, purpose) => {
   try {
     console.info(`Release Loop: ${purpose} request started`, issueKey);
     const request = (async () => {
-      const response = await api.asApp().requestJira(jiraRoute, {
+      const response = await api.asUser().requestJira(jiraRoute, {
         signal: controller.signal
       });
 
@@ -61,7 +59,7 @@ const requestJiraWithTimeout = async (jiraRoute, issueKey, purpose) => {
   }
 };
 
-resolver.define('getIssueEvidence', async (req) => {
+const getIssueEvidence = async (req) => {
   const rawIssueKey = req.payload?.issueKey;
   const issueKey = typeof rawIssueKey === 'string'
     ? rawIssueKey.trim().toUpperCase()
@@ -170,6 +168,8 @@ resolver.define('getIssueEvidence', async (req) => {
       error: `Could not fetch Jira evidence${issueKey ? ` for ${issueKey}` : ''}: ${message}`
     };
   }
-});
+};
 
-export const handler = resolver.getDefinitions();
+export function registerIssueEvidenceResolver(resolver) {
+  resolver.define('getIssueEvidence', getIssueEvidence);
+}

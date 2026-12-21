@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ForgeReconciler, {
   Box,
   Button,
@@ -12,10 +12,26 @@ import ForgeReconciler, {
   Textfield,
   Text,
 } from '@forge/react';
-import { invoke } from '@forge/bridge';
+import { invoke, view } from '@forge/bridge';
+import {
+  assertCompletionMutationSucceeded,
+  getCompletionControlState,
+} from './completion-attestation-ui.mjs';
 
 const getErrorMessage = (error) =>
   error instanceof Error ? error.message : String(error);
+
+const withTimeout = (promise, timeoutMs, message) => {
+  let timeoutId;
+  const timeout = new Promise((resolve, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs);
+  });
+
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timeoutId));
+};
+
+const CONTEXT_TIMEOUT_MS = 10_000;
+const INVOCATION_TIMEOUT_MS = 25_000;
 
 const getCompletionStatusLabel = (status) => {
   const labels = {
@@ -40,15 +56,24 @@ const App = () => {
   const [classificationError, setClassificationError] = useState('');
   const [selectedIssueTypeIds, setSelectedIssueTypeIds] = useState([]);
   const [completionInputs, setCompletionInputs] = useState({});
+  const [currentIssueKey, setCurrentIssueKey] = useState('');
+  const [issueContextError, setIssueContextError] = useState('');
+  const [issueEvidence, setIssueEvidence] = useState(null);
+  const [issueEvidenceError, setIssueEvidenceError] = useState('');
+  const [issueEvidenceLoading, setIssueEvidenceLoading] = useState(false);
   const [savingClassification, setSavingClassification] = useState(false);
   const [updating, setUpdating] = useState('');
-  const [completionUpdating, setCompletionUpdating] = useState('');
+  const [completionUpdating, setCompletionUpdating] = useState({});
+  const completionInFlight = useRef(new Set());
+  const issueContextKey = useRef('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const result = await invoke('getCallbackData');
+      const result = issueContextKey.current
+        ? await invoke('getCallbackData', { issueKey: issueContextKey.current })
+        : await invoke('getCallbackData');
       if (!result || result.error) {
         throw new Error(result?.error || 'The resolver returned no callback data.');
       }
@@ -63,9 +88,69 @@ const App = () => {
     }
   }, []);
 
+  const loadIssueEvidence = useCallback(async (issueKey) => {
+    setIssueEvidenceLoading(true);
+    setIssueEvidenceError('');
+    try {
+      const result = await withTimeout(
+        invoke('getIssueEvidence', { issueKey }),
+        INVOCATION_TIMEOUT_MS,
+        `Timed out while fetching Jira evidence for ${issueKey}.`
+      );
+      if (!result || result.error) {
+        throw new Error(result?.error || 'The resolver returned no Jira evidence.');
+      }
+      if (!Array.isArray(result.linkedIssues)) {
+        throw new Error('The resolver returned an unexpected evidence response.');
+      }
+      setIssueEvidence(result);
+    } catch (loadError) {
+      setIssueEvidenceError(getErrorMessage(loadError));
+      setIssueEvidence(null);
+    } finally {
+      setIssueEvidenceLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    let mounted = true;
+    const initialize = async () => {
+      let issueKey = '';
+      try {
+        const context = await withTimeout(
+          view.getContext(),
+          CONTEXT_TIMEOUT_MS,
+          'Timed out while reading the Jira issue context.'
+        );
+        issueKey = context?.extension?.issue?.key || '';
+      } catch (contextError) {
+        setIssueContextError(getErrorMessage(contextError));
+      }
+
+      if (!mounted) return;
+      issueContextKey.current = issueKey;
+      setCurrentIssueKey(issueKey);
+
+      await Promise.all([
+        loadData(),
+        issueKey ? loadIssueEvidence(issueKey) : Promise.resolve(),
+      ]);
+    };
+
+    void initialize();
+    return () => {
+      mounted = false;
+    };
+  }, [loadData, loadIssueEvidence]);
+
+  const refreshData = async () => {
+    await Promise.all([
+      loadData(),
+      currentIssueKey
+        ? loadIssueEvidence(currentIssueKey)
+        : Promise.resolve(),
+    ]);
+  };
 
   const updateConfirmation = async (issue, fix) => {
     const actionKey = `${issue.key}:${fix.key}`;
@@ -103,6 +188,8 @@ const App = () => {
 
   const updateCompletionAttestation = async (issue, fix, revoke = false) => {
     const actionKey = `${issue.key}:${fix.key}`;
+    if (completionInFlight.current.has(actionKey)) return;
+
     const input = completionInputs[actionKey] || {};
     const evidenceReference = input.evidenceReference?.trim() || '';
     const evidenceExplanation = input.evidenceExplanation?.trim() || '';
@@ -117,7 +204,8 @@ const App = () => {
       return;
     }
 
-    setCompletionUpdating(actionKey);
+    completionInFlight.current.add(actionKey);
+    setCompletionUpdating((current) => ({ ...current, [actionKey]: true }));
     setCompletionError('');
     setCompletionSuccess('');
     try {
@@ -136,12 +224,7 @@ const App = () => {
             evidenceExplanation,
           }
       );
-      if (!result || result.error || result.ok !== true) {
-        throw new Error(
-          result?.error ||
-          `Could not ${revoke ? 'revoke' : 'approve'} completion evidence.`
-        );
-      }
+      assertCompletionMutationSucceeded(result, revoke ? 'revoke' : 'approve');
 
       const refreshed = await loadData();
       setCompletionNoticeAppearance(refreshed ? 'confirmation' : 'warning');
@@ -154,7 +237,12 @@ const App = () => {
       await loadData();
       setCompletionError(message);
     } finally {
-      setCompletionUpdating('');
+      completionInFlight.current.delete(actionKey);
+      setCompletionUpdating((current) => {
+        const next = { ...current };
+        delete next[actionKey];
+        return next;
+      });
     }
   };
 
@@ -186,6 +274,11 @@ const App = () => {
 
   const canManageCompletion = data?.completionAttestationPermission?.canManage === true;
   const permissionStatus = data?.completionAttestationPermission?.status;
+  const completionPermissionLabel = canManageCompletion
+    ? 'Verified: project administrator'
+    : permissionStatus === 'denied'
+      ? 'Not granted to the current user'
+      : 'Could not be verified';
   const renderIssue = (issue, ready) => (
     <SectionMessage
       key={issue.key}
@@ -220,8 +313,13 @@ const App = () => {
           issue.fixes.map((fix) => {
             const actionKey = `${issue.key}:${fix.key}`;
             const attestationStatus = fix.completionAttestationStatus || 'missing';
-            const canEditCompletion = canManageCompletion &&
-              ['active', 'stale', 'missing', 'revoked'].includes(attestationStatus);
+            const completionControlState = getCompletionControlState({
+              confirmed: fix.confirmed,
+              status: attestationStatus,
+              canManage: canManageCompletion,
+              permissionStatus,
+            });
+            const isCompletionUpdating = completionUpdating[actionKey] === true;
             return (
               <Box key={fix.key}>
                 <Stack space="space.100">
@@ -244,10 +342,13 @@ const App = () => {
                       </Text>
                     </>
                   )}
-                  {fix.confirmed && (
+                  {completionControlState.showSection && (
                     <Stack space="space.100">
                       <Text>
                         Completion attestation: {getCompletionStatusLabel(attestationStatus)}
+                      </Text>
+                      <Text>
+                        Project administrator permission: {completionPermissionLabel}
                       </Text>
                       {fix.completionEvidenceReference && (
                         <Text>Evidence reference: {fix.completionEvidenceReference}</Text>
@@ -281,7 +382,7 @@ const App = () => {
                             : ''}
                         </Text>
                       )}
-                      {canEditCompletion && (
+                      {completionControlState.showControls && (
                         <>
                           <Label labelFor={`completion-reference-${actionKey}`}>
                             Evidence reference (optional if explanation is provided)
@@ -314,10 +415,10 @@ const App = () => {
                             }
                           />
                           <Button
-                            isDisabled={completionUpdating === actionKey || loading}
+                            isDisabled={isCompletionUpdating || loading}
                             onClick={() => updateCompletionAttestation(issue, fix)}
                           >
-                            {completionUpdating === actionKey
+                            {isCompletionUpdating
                               ? 'Saving completion...'
                               : attestationStatus === 'active'
                                 ? 'Update completion evidence'
@@ -325,7 +426,7 @@ const App = () => {
                                   ? 'Re-attest successful completion'
                                   : 'Confirm successful completion'}
                           </Button>
-                          {['active', 'stale'].includes(attestationStatus) && (
+                          {completionControlState.showRevoke && (
                             <>
                               <Label labelFor={`completion-revocation-reason-${actionKey}`}>
                                 Revocation reason
@@ -344,10 +445,10 @@ const App = () => {
                               />
                               <Button
                                 appearance="danger"
-                                isDisabled={completionUpdating === actionKey || loading}
+                                isDisabled={isCompletionUpdating || loading}
                                 onClick={() => updateCompletionAttestation(issue, fix, true)}
                               >
-                                {completionUpdating === actionKey
+                                {isCompletionUpdating
                                   ? 'Saving completion...'
                                   : 'Revoke completion approval'}
                               </Button>
@@ -355,18 +456,28 @@ const App = () => {
                           )}
                         </>
                       )}
-                      {canManageCompletion && !canEditCompletion && (
-                        <Text>
-                          Completion controls are disabled until the saved evidence state can be verified.
-                        </Text>
+                      {completionControlState.unavailableReason && (
+                        <SectionMessage
+                          appearance={permissionStatus === 'unavailable' ||
+                            canManageCompletion ? 'error' : 'warning'}
+                        >
+                          <Text>{completionControlState.unavailableReason}</Text>
+                        </SectionMessage>
                       )}
                     </Stack>
+                  )}
+                  {!completionControlState.showSection && (
+                    <SectionMessage appearance="information">
+                      <Text>
+                        Completion attestation: {completionControlState.unavailableReason}
+                      </Text>
+                    </SectionMessage>
                   )}
                   <Button
                     appearance={fix.confirmed ? 'subtle' : 'default'}
                     isDisabled={
                       updating === actionKey ||
-                      completionUpdating === actionKey ||
+                      isCompletionUpdating ||
                       loading
                     }
                     onClick={() => updateConfirmation(issue, fix)}
@@ -403,7 +514,7 @@ const App = () => {
         <SectionMessage appearance="error">
           <Text>{error}</Text>
         </SectionMessage>
-        <Button onClick={() => loadData()}>Try again</Button>
+        <Button onClick={() => refreshData()}>Try again</Button>
       </Stack>
     );
   }
@@ -450,9 +561,14 @@ const App = () => {
         </SectionMessage>
       )}
 
-      <Button onClick={() => loadData()} isDisabled={loading}>
+      <Button onClick={() => refreshData()} isDisabled={loading}>
         {loading ? 'Refreshing...' : 'Refresh'}
       </Button>
+      {issueContextError && (
+        <SectionMessage appearance="error">
+          <Text>Could not read the current Jira issue context: {issueContextError}</Text>
+        </SectionMessage>
+      )}
       {permissionStatus === 'denied' && (
         <SectionMessage appearance="warning">
           <Text>
@@ -466,6 +582,74 @@ const App = () => {
             Project administrator permission could not be verified. Completion controls are disabled; refresh or contact a Jira administrator.
           </Text>
         </SectionMessage>
+      )}
+
+      {currentIssueKey && (
+        <Stack space="space.200">
+          <Heading size="medium">Current issue evidence</Heading>
+          {issueEvidenceLoading && <Text>Loading evidence for {currentIssueKey}...</Text>}
+          {issueEvidenceError && (
+            <SectionMessage appearance="error">
+              <Text>{issueEvidenceError}</Text>
+            </SectionMessage>
+          )}
+          {issueEvidence && (
+            <>
+              <SectionMessage appearance="information">
+                <Text>Customer issue: {issueEvidence.issueKey}</Text>
+              </SectionMessage>
+              <Text weight="bold">{issueEvidence.summary || 'Summary unavailable'}</Text>
+              <Text>Status: {issueEvidence.status || 'Unknown'}</Text>
+              <Text weight="bold">Customer issue resolution:</Text>
+              <Text>{issueEvidence.resolution || 'Not resolved'}</Text>
+              <Text weight="bold">Customer issue Fix Versions:</Text>
+              {issueEvidence.fixVersions?.length
+                ? issueEvidence.fixVersions.map((version, index) => (
+                  <Text key={`${version.name}-${index}`}>
+                    {version.name}: {version.released ? 'Released' : 'Unreleased'}
+                  </Text>
+                ))
+                : <Text>No Fix Version assigned.</Text>}
+
+              <Heading size="small">Linked Jira Issues</Heading>
+              {issueEvidence.linkedIssues.length === 0 ? (
+                <Text>No linked issues found.</Text>
+              ) : (
+                issueEvidence.linkedIssues.map((linked) => (
+                  <Box key={linked.key}>
+                    <Stack space="space.100">
+                      <Text weight="bold">{linked.key}: {linked.summary}</Text>
+                      {linked.error ? (
+                        <SectionMessage appearance="error">
+                          <Text>{linked.error}</Text>
+                        </SectionMessage>
+                      ) : (
+                        <>
+                          <Text>Status: {linked.status || 'Unknown'}</Text>
+                          <Text>Resolution: {linked.resolution || 'Not resolved'}</Text>
+                          <Text weight="bold">Fix Versions:</Text>
+                          {linked.fixVersions?.length
+                            ? linked.fixVersions.map((version, index) => (
+                              <Text key={`${version.name}-${index}`}>
+                                {version.name}: {version.released ? 'Released' : 'Unreleased'}
+                              </Text>
+                            ))
+                            : <Text>No Fix Version assigned.</Text>}
+                        </>
+                      )}
+                    </Stack>
+                  </Box>
+                ))
+              )}
+              <SectionMessage appearance="warning">
+                <Text>
+                  Linked issues are candidates only. A human must confirm which
+                  issues actually fix the customer problem.
+                </Text>
+              </SectionMessage>
+            </>
+          )}
+        </Stack>
       )}
 
       <Heading size="medium">Customer Issue Classification</Heading>
