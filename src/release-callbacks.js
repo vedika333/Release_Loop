@@ -17,6 +17,8 @@ const SEARCH_PAGE_SIZE = 100;
 const DETAIL_BATCH_SIZE = 8;
 const CUSTOMER_TYPES_KEY = (projectKey) =>
   `release-loop:customer-issue-types:${projectKey}`;
+const CUSTOMER_ISSUE_IDS_KEY = (projectKey) =>
+  `release-loop:customer-reported-issue-ids:${projectKey}`;
 const CONFIRMATION_KEY = (projectKey, issueKey) =>
   `release-loop:confirmations:${projectKey}:${issueKey}`;
 const EVIDENCE_STATE_KEY = (projectKey, customerIssueId, fixIssueId) =>
@@ -768,12 +770,23 @@ async function getLinkedIssueDetails(linkedIssue) {
     const fields = issue.fields;
     if (!fields) throw new Error(`Jira returned no fields for linked issue ${linkedIssue.key}.`);
 
+    const jiraStatusName = isNonEmptyString(fields.status?.name)
+      ? fields.status.name
+      : null;
+    const statusFallback = isNonEmptyString(linkedIssue.statusName)
+      ? linkedIssue.statusName
+      : null;
+    const status = jiraStatusName || statusFallback;
     return {
       ...linkedIssue,
       id: issue.id === undefined || issue.id === null ? null : String(issue.id),
       key: issue.key,
-      summary: fields.summary || 'Summary unavailable',
-      status: fields.status?.name || 'Unknown',
+      summary: fields.summary || linkedIssue.summary || 'Summary unavailable',
+      status: status || 'Unavailable',
+      statusSource: jiraStatusName ? 'issue details' : statusFallback ? 'issue link' : null,
+      statusUnavailableReason: status
+        ? null
+        : `Jira returned linked issue ${linkedIssue.key} without fields.status.name, and the issue-link payload contained no status.`,
       statusCategory: fields.status?.statusCategory?.key || null,
       resolution: fields.resolution?.name || null,
       fixVersions: (fields.fixVersions || []).map((version) => ({
@@ -784,13 +797,15 @@ async function getLinkedIssueDetails(linkedIssue) {
       })),
     };
   } catch (error) {
+    const message = getErrorMessage(error);
     return {
       ...linkedIssue,
       summary: 'Issue details unavailable',
       status: 'Unavailable',
+      statusUnavailableReason: message,
       resolution: null,
       fixVersions: [],
-      error: getErrorMessage(error),
+      error: message,
     };
   }
 }
@@ -868,7 +883,8 @@ async function getValidatedIssuePair(
   if (
     !customerIssue?.fields ||
     customerIssue.fields.project?.key !== projectKey ||
-    String(customerIssue.key || '').toUpperCase() !== customerIssueKey
+    String(customerIssue.key || '').toUpperCase() !== customerIssueKey ||
+    !isNonEmptyString(customerIssue.id)
   ) {
     throw createInvalidIssuePairError(
       `${customerIssueKey} is not a valid customer issue in project ${projectKey}.`
@@ -885,10 +901,10 @@ async function getValidatedIssuePair(
     );
   }
 
-  const selectedIssueTypeIds = await kvs.get(CUSTOMER_TYPES_KEY(projectKey));
+  const designatedCustomerIssueIds = await kvs.get(CUSTOMER_ISSUE_IDS_KEY(projectKey));
   if (
-    !Array.isArray(selectedIssueTypeIds) ||
-    !selectedIssueTypeIds.map(String).includes(String(customerIssue.fields.issuetype?.id ?? ''))
+    !Array.isArray(designatedCustomerIssueIds) ||
+    !designatedCustomerIssueIds.map(String).includes(String(customerIssue.id))
   ) {
     throw createInvalidIssuePairError(
       `${customerIssueKey} is not classified as a customer-reported issue in this project.`
@@ -1064,13 +1080,24 @@ async function getCompletionAttestationDetails({
   };
 }
 
-function currentFixDetails(fixIssue) {
+function currentFixDetails(fixIssue, statusFallback) {
   const fields = fixIssue.fields;
+  const jiraStatusName = isNonEmptyString(fields.status?.name)
+    ? fields.status.name
+    : null;
+  const fallbackStatus = isNonEmptyString(statusFallback?.status)
+    && statusFallback.status !== 'Unavailable'
+    ? statusFallback.status
+    : null;
   return {
     id: String(fixIssue.id),
     key: fixIssue.key,
     summary: fields.summary || 'Summary unavailable',
-    status: fields.status?.name || 'Unknown',
+    status: jiraStatusName || fallbackStatus || 'Unavailable',
+    statusUnavailableReason: jiraStatusName || fallbackStatus
+      ? null
+      : statusFallback?.statusUnavailableReason ||
+        `Jira returned linked issue ${fixIssue.key} without fields.status.name, and no status was available from its issue-link payload.`,
     statusCategory: fields.status?.statusCategory?.key || null,
     resolution: fields.resolution?.name || null,
     fixVersions: (fields.fixVersions || []).map((version) => ({
@@ -1263,10 +1290,17 @@ export async function getCallbackDataForProject(
     : '';
 
   try {
-    const [issues, versions, savedIssueTypeIds, completionAttestationPermission] = await Promise.all([
+    const [
+      issues,
+      versions,
+      savedIssueTypeIds,
+      savedCustomerIssueIds,
+      completionAttestationPermission,
+    ] = await Promise.all([
       searchProjectIssues(projectKey),
       getProjectVersions(projectKey),
       kvs.get(CUSTOMER_TYPES_KEY(projectKey)),
+      kvs.get(CUSTOMER_ISSUE_IDS_KEY(projectKey)),
       includePermissionCheck
         ? getProjectAdministratorPermission(projectKey)
         : Promise.resolve(null),
@@ -1284,10 +1318,16 @@ export async function getCallbackDataForProject(
     const selectedIssueTypeIds = Array.isArray(savedIssueTypeIds)
       ? savedIssueTypeIds.map(String)
       : [];
-    const classifiedCustomerIssues = filterCustomerIssues(issues, selectedIssueTypeIds);
-    const customerIssueRecords = targetIssueKey
-      ? classifiedCustomerIssues.filter((issue) => issue.key === targetIssueKey)
-      : classifiedCustomerIssues;
+    const designatedCustomerIssueIds = Array.isArray(savedCustomerIssueIds)
+      ? Array.from(new Set(savedCustomerIssueIds.map(String)))
+      : [];
+    const customerIssueRecords = filterCustomerIssues(
+      issues,
+      designatedCustomerIssueIds
+    );
+    const displayedCustomerIssueRecords = targetIssueKey
+      ? customerIssueRecords.filter((issue) => issue.key === targetIssueKey)
+      : customerIssueRecords;
     const savedEvidenceStates = [];
     let evidenceStateReadError = null;
     try {
@@ -1313,6 +1353,26 @@ export async function getCallbackDataForProject(
       JSON.stringify([state.customerIssueId, state.fixIssueId]),
       state,
     ]));
+    const issueKeyById = new Map(issues
+      .filter((issue) => issue.id !== undefined && issue.id !== null)
+      .map((issue) => [String(issue.id), issue.key]));
+    const confirmedEngineeringIssueKeys = new Set(
+      savedEvidenceStates
+        .filter((state) => state.confirmed)
+        .map((state) => issueKeyById.get(String(state.fixIssueId)))
+        .filter(Boolean)
+    );
+    const legacyConfirmedKeysByCustomer = new Map();
+    for (const issue of customerIssueRecords) {
+      const saved = await kvs.get(CONFIRMATION_KEY(projectKey, issue.key));
+      const confirmedKeys = new Set(Array.isArray(saved) ? saved : []);
+      legacyConfirmedKeysByCustomer.set(issue.key, confirmedKeys);
+      for (const linked of getLinkedIssues(issue)) {
+        if (confirmedKeys.has(linked.key)) {
+          confirmedEngineeringIssueKeys.add(linked.key);
+        }
+      }
+    }
 
     const linkedByKey = new Map();
     for (const issue of customerIssueRecords) {
@@ -1328,7 +1388,7 @@ export async function getCallbackDataForProject(
     );
     const detailByKey = new Map(linkedDetails.map((issue) => [issue.key, issue]));
 
-    const customerIssues = await mapInBatches(customerIssueRecords, DETAIL_BATCH_SIZE, async (issue) => {
+    const customerIssues = await mapInBatches(displayedCustomerIssueRecords, DETAIL_BATCH_SIZE, async (issue) => {
       const linkedIssues = getLinkedIssues(issue).map((linked) => ({
         ...detailByKey.get(linked.key),
         linkType: linked.linkType,
@@ -1363,8 +1423,7 @@ export async function getCallbackDataForProject(
           }
         }
       }
-      const saved = await kvs.get(CONFIRMATION_KEY(projectKey, issue.key));
-      const confirmedKeys = new Set(Array.isArray(saved) ? saved : []);
+      const confirmedKeys = legacyConfirmedKeysByCustomer.get(issue.key) || new Set();
       let fixes = linkedIssues.map((linked) => ({
         ...linked,
         confirmed: evidenceStateByPair.has(JSON.stringify([
@@ -1405,7 +1464,7 @@ export async function getCallbackDataForProject(
 
           const currentFix = {
             ...fix,
-            ...currentFixDetails(issuePair.fixIssue),
+            ...currentFixDetails(issuePair.fixIssue, fix),
           };
           const state = evidenceStateByPair.get(JSON.stringify([
             String(issue.id),
@@ -1449,11 +1508,34 @@ export async function getCallbackDataForProject(
       };
     });
 
+    const designatedCustomerIssueIdSet = new Set(designatedCustomerIssueIds);
+    const projectIssues = issues.map((issue) => {
+      const isCustomerReported = designatedCustomerIssueIdSet.has(String(issue.id));
+      const isConfirmedEngineeringFix = confirmedEngineeringIssueKeys.has(issue.key);
+      return {
+        key: issue.key,
+        summary: issue.fields?.summary || 'Summary unavailable',
+        issueType: issue.fields?.issuetype?.name || 'Unknown',
+        designation: isCustomerReported
+          ? 'customer-reported'
+          : isConfirmedEngineeringFix
+            ? 'engineering-fix'
+            : 'unclassified',
+      };
+    });
+    const legacyIssueTypes = selectedIssueTypeIds.map((id) => ({
+      id,
+      name: availableIssueTypes.find((issueType) => issueType.id === id)?.name || id,
+    }));
+
     return {
       projectKey,
       availableIssueTypes,
       selectedIssueTypeIds,
-      classificationRequired: selectedIssueTypeIds.length === 0,
+      legacyIssueTypes,
+      projectIssues,
+      classificationRequired: designatedCustomerIssueIds.length === 0,
+      designatedCustomerIssueCount: designatedCustomerIssueIds.length,
       completionAttestationPermission,
       releasedVersions: (Array.isArray(versions) ? versions : [])
         .filter((version) => version.released === true)
@@ -1496,6 +1578,7 @@ resolver.define('setCustomerIssueTypes', async ({ context, payload }) => {
   ));
 
   try {
+    await assertProjectAdministrator(projectKey);
     const issues = await searchProjectIssues(projectKey);
     const availableIds = new Set(
       issues
@@ -1513,6 +1596,64 @@ resolver.define('setCustomerIssueTypes', async ({ context, payload }) => {
   } catch (error) {
     const message = getErrorMessage(error);
     console.error('Release Callbacks classification save failed:', projectKey, message);
+    return { error: message };
+  }
+});
+
+resolver.define('setCustomerIssueDesignation', async ({ context, payload }) => {
+  const projectKey = resolveProjectKey(context);
+  const issueKey = typeof payload?.issueKey === 'string'
+    ? payload.issueKey.trim().toUpperCase()
+    : '';
+  const isCustomerReported = payload?.isCustomerReported;
+
+  if (!projectKey) return { error: 'Could not identify the current Jira project from Forge context.' };
+  if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey)) {
+    return { error: 'A valid Jira issue key is required.' };
+  }
+  if (typeof isCustomerReported !== 'boolean') {
+    return { error: 'Choose whether this issue is customer-reported.' };
+  }
+
+  try {
+    await assertProjectAdministrator(projectKey);
+    const issues = await searchProjectIssues(projectKey);
+    const issueByKey = new Map(issues.map((issue) => [issue.key, issue]));
+    const targetIssue = issueByKey.get(issueKey);
+    if (!targetIssue?.id) {
+      return { error: `${issueKey} was not found or is not accessible in project ${projectKey}.` };
+    }
+
+    const savedDesignationIds = await kvs.get(CUSTOMER_ISSUE_IDS_KEY(projectKey));
+    const designatedIds = new Set(
+      Array.isArray(savedDesignationIds) ? savedDesignationIds.map(String) : []
+    );
+    const targetId = String(targetIssue.id);
+    if (isCustomerReported) {
+      const conflictingCustomer = issues.find((otherIssue) =>
+        otherIssue.key !== issueKey &&
+        designatedIds.has(String(otherIssue.id)) &&
+        (
+          getLinkedIssues(targetIssue).some((linked) => linked.key === otherIssue.key) ||
+          getLinkedIssues(otherIssue).some((linked) => linked.key === issueKey)
+        )
+      );
+      if (conflictingCustomer) {
+        return {
+          error: `${issueKey} is linked to already designated customer issue ${conflictingCustomer.key}. Remove that designation first to prevent reciprocal primary entries.`,
+        };
+      }
+      designatedIds.add(targetId);
+    } else {
+      designatedIds.delete(targetId);
+    }
+
+    const savedIds = Array.from(designatedIds).sort();
+    await kvs.set(CUSTOMER_ISSUE_IDS_KEY(projectKey), savedIds);
+    return { ok: true, issueKey, isCustomerReported, designatedCustomerIssueCount: savedIds.length };
+  } catch (error) {
+    const message = getErrorMessage(error);
+    console.error('Release Callbacks customer issue designation failed:', projectKey, issueKey, message);
     return { error: message };
   }
 });

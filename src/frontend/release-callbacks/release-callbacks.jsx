@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ForgeReconciler, {
   Box,
   Button,
-  Checkbox,
   Heading,
   Label,
   SectionMessage,
@@ -54,14 +53,14 @@ const App = () => {
   const [completionSuccess, setCompletionSuccess] = useState('');
   const [completionNoticeAppearance, setCompletionNoticeAppearance] = useState('confirmation');
   const [classificationError, setClassificationError] = useState('');
-  const [selectedIssueTypeIds, setSelectedIssueTypeIds] = useState([]);
+  const [classificationSuccess, setClassificationSuccess] = useState('');
   const [completionInputs, setCompletionInputs] = useState({});
   const [currentIssueKey, setCurrentIssueKey] = useState('');
   const [issueContextError, setIssueContextError] = useState('');
   const [issueEvidence, setIssueEvidence] = useState(null);
   const [issueEvidenceError, setIssueEvidenceError] = useState('');
   const [issueEvidenceLoading, setIssueEvidenceLoading] = useState(false);
-  const [savingClassification, setSavingClassification] = useState(false);
+  const [classificationUpdating, setClassificationUpdating] = useState('');
   const [updating, setUpdating] = useState('');
   const [completionUpdating, setCompletionUpdating] = useState({});
   const completionInFlight = useRef(new Set());
@@ -78,7 +77,6 @@ const App = () => {
         throw new Error(result?.error || 'The resolver returned no callback data.');
       }
       setData(result);
-      setSelectedIssueTypeIds(result.selectedIssueTypeIds || []);
       return true;
     } catch (loadError) {
       setError(getErrorMessage(loadError));
@@ -246,30 +244,28 @@ const App = () => {
     }
   };
 
-  const saveClassification = async () => {
-    setSavingClassification(true);
+  const updateCustomerDesignation = async (issue) => {
+    const isCustomerReported = issue.designation !== 'customer-reported';
+    setClassificationUpdating(issue.key);
     setClassificationError('');
+    setClassificationSuccess('');
     try {
-      const result = await invoke('setCustomerIssueTypes', {
-        issueTypeIds: selectedIssueTypeIds,
+      const result = await invoke('setCustomerIssueDesignation', {
+        issueKey: issue.key,
+        isCustomerReported,
       });
       if (!result || result.error) {
-        throw new Error(result?.error || 'Could not save customer issue classification.');
+        throw new Error(result?.error || 'Could not save the customer issue designation.');
       }
-      await loadData();
+      const refreshed = await loadData();
+      setClassificationSuccess(refreshed
+        ? `${issue.key} ${isCustomerReported ? 'designated as customer-reported' : 'removed from customer-reported issues'}.`
+        : 'The designation was saved, but the latest data could not be refreshed. Refresh before relying on the displayed classification.');
     } catch (saveError) {
       setClassificationError(getErrorMessage(saveError));
     } finally {
-      setSavingClassification(false);
+      setClassificationUpdating('');
     }
-  };
-
-  const toggleIssueType = (issueTypeId, checked) => {
-    setSelectedIssueTypeIds((current) => {
-      if (checked) return current.includes(issueTypeId) ? current : [...current, issueTypeId];
-      return current.filter((id) => id !== issueTypeId);
-    });
-    setClassificationError('');
   };
 
   const canManageCompletion = data?.completionAttestationPermission?.canManage === true;
@@ -325,13 +321,22 @@ const App = () => {
                 <Stack space="space.100">
                   <Text>{fix.key}: {fix.summary}</Text>
                   <Text>Link type: {fix.linkType}</Text>
+                  <Text>
+                    Classification: {fix.confirmed
+                      ? 'Engineering fix (human-confirmed for this customer issue)'
+                      : 'Unclassified linked issue; not confirmed as a fix'}
+                  </Text>
                   {fix.error ? (
                     <SectionMessage appearance="error">
                       <Text>{fix.error}</Text>
                     </SectionMessage>
                   ) : (
                     <>
-                      <Text>Status: {fix.status}</Text>
+                      {fix.status === 'Unavailable' ? (
+                        <Text>Status unavailable: {fix.statusUnavailableReason || 'Jira did not return a status name.'}</Text>
+                      ) : (
+                        <Text>Status: {fix.status}</Text>
+                      )}
                       <Text>Resolution: {fix.resolution || 'Not set'}</Text>
                       <Text>
                         Fix Versions: {fix.fixVersions.length
@@ -560,6 +565,11 @@ const App = () => {
           <Text>{classificationError}</Text>
         </SectionMessage>
       )}
+      {classificationSuccess && (
+        <SectionMessage appearance="success">
+          <Text>{classificationSuccess}</Text>
+        </SectionMessage>
+      )}
 
       <Button onClick={() => refreshData()} isDisabled={loading}>
         {loading ? 'Refreshing...' : 'Refresh'}
@@ -623,9 +633,14 @@ const App = () => {
                         <SectionMessage appearance="error">
                           <Text>{linked.error}</Text>
                         </SectionMessage>
+                      ) : null}
+                      {linked.status === 'Unavailable' || !linked.status ? (
+                        <Text>Status unavailable: {linked.statusUnavailableReason || 'Jira did not return a status name.'}</Text>
                       ) : (
+                        <Text>Status: {linked.status}</Text>
+                      )}
+                      {!linked.error && (
                         <>
-                          <Text>Status: {linked.status || 'Unknown'}</Text>
                           <Text>Resolution: {linked.resolution || 'Not resolved'}</Text>
                           <Text weight="bold">Fix Versions:</Text>
                           {linked.fixVersions?.length
@@ -652,39 +667,75 @@ const App = () => {
         </Stack>
       )}
 
-      <Heading size="medium">Customer Issue Classification</Heading>
+      <Heading size="medium">Issue Classification</Heading>
       <Text>
-        Select the Jira issue types used for customer-reported issues in this
-        project. Other issue types will only appear as linked engineering fixes.
+        Project administrators explicitly designate customer-reported issues.
+        Jira issue type and links do not establish that an issue is a customer
+        report or a confirmed engineering fix.
       </Text>
-      {data?.availableIssueTypes?.length ? (
+      {permissionStatus === 'denied' && (
+        <SectionMessage appearance="warning">
+          <Text>Only a project administrator can add or remove customer-reported designations. Existing designations remain visible.</Text>
+        </SectionMessage>
+      )}
+      {permissionStatus === 'unavailable' && (
+        <SectionMessage appearance="error">
+          <Text>Project administrator permission could not be verified. Customer issue classification changes are disabled.</Text>
+        </SectionMessage>
+      )}
+      {data?.legacyIssueTypes?.length > 0 && (
+        <SectionMessage appearance="warning">
+          <Text>
+            Existing issue-type classification settings are retained for compatibility
+            ({data.legacyIssueTypes.map((issueType) => issueType.name).join(', ')}),
+            but no longer determine which issues are customer-reported. No evidence
+            or audit history is deleted when designations change.
+          </Text>
+        </SectionMessage>
+      )}
+      {data?.projectIssues?.length ? (
         <Stack space="space.100">
-          {data.availableIssueTypes.map((issueType) => (
-            <Checkbox
-              key={issueType.id}
-              value={issueType.id}
-              label={issueType.name}
-              isChecked={selectedIssueTypeIds.includes(issueType.id)}
-              onChange={(event) =>
-                toggleIssueType(issueType.id, event.target.checked === true)
-              }
-            />
-          ))}
+          {data.projectIssues.map((issue) => {
+            const customerReported = issue.designation === 'customer-reported';
+            const designationLabel = customerReported
+              ? 'Customer-reported'
+              : issue.designation === 'engineering-fix'
+                ? 'Engineering fix (human-confirmed)'
+                : 'Unclassified';
+            return (
+              <Box key={issue.key}>
+                <Stack space="space.100">
+                  <Text>{issue.key}: {issue.summary}</Text>
+                  <Text>Jira issue type: {issue.issueType}</Text>
+                  <Text>Release Loop classification: {designationLabel}</Text>
+                  <Button
+                    isDisabled={
+                      !canManageCompletion ||
+                      loading ||
+                      classificationUpdating !== ''
+                    }
+                    onClick={() => updateCustomerDesignation(issue)}
+                  >
+                    {classificationUpdating === issue.key
+                      ? 'Saving designation...'
+                      : customerReported
+                        ? 'Remove customer-reported designation'
+                        : 'Mark as customer-reported'}
+                  </Button>
+                </Stack>
+              </Box>
+            );
+          })}
         </Stack>
       ) : (
-        <Text>No Jira issue types were found in this project.</Text>
+        <Text>No accessible Jira issues were found for classification.</Text>
       )}
-      <Button
-        onClick={() => saveClassification()}
-        isDisabled={savingClassification || loading}
-      >
-        {savingClassification ? 'Saving classification...' : 'Save customer issue types'}
-      </Button>
       {data?.classificationRequired && (
         <SectionMessage appearance="information">
           <Text>
-            Choose and save at least one issue type to classify customer-reported
-            issues. No primary issue entries are shown until classification is set.
+            No customer issues are designated yet. Mark customer-reported issues
+            above; other issues will remain unclassified unless a support user
+            explicitly confirms them as fixes.
           </Text>
         </SectionMessage>
       )}

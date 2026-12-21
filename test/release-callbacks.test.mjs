@@ -7,6 +7,10 @@ const mockState = {
   permission: true,
   permissionFailure: false,
   customerLinks: true,
+  linkDirection: 'inward',
+  embeddedLinkedStatusName: null,
+  linkedStatusName: 'Done',
+  additionalProjectIssues: [],
   fixStatusId: 'done',
   fixStatusCategory: 'done',
   fixResolution: null,
@@ -213,18 +217,30 @@ function response(data, status = 200) {
   };
 }
 
+const linkedIssueReference = () => ({
+  key: 'RL-2',
+  ...(mockState.embeddedLinkedStatusName
+    ? { fields: { status: { name: mockState.embeddedLinkedStatusName } } }
+    : {}),
+});
+
+const customerIssueLink = () => ({
+  id: 'link-1',
+  type: { id: 'link-type-1', name: 'relates to' },
+  [mockState.linkDirection === 'outward' ? 'outwardIssue' : 'inwardIssue']:
+    linkedIssueReference(),
+});
+
 const customerIssue = () => ({
   id: '10001',
   key: 'RL-1',
   fields: {
     project: { key: 'RL' },
-    issuetype: { id: '100' },
+    summary: 'Customer issue',
+    status: { name: 'Open' },
+    issuetype: { id: '100', name: 'Customer Bug' },
     issuelinks: mockState.customerLinks
-      ? [{
-        id: 'link-1',
-        type: { id: 'link-type-1' },
-        inwardIssue: { key: 'RL-2' },
-      }]
+      ? [customerIssueLink()]
       : [],
   },
 });
@@ -236,6 +252,7 @@ const fixIssue = () => ({
     project: { key: 'RL' },
     summary: 'Engineering fix',
     status: {
+      ...(mockState.linkedStatusName ? { name: mockState.linkedStatusName } : {}),
       id: mockState.fixStatusId,
       statusCategory: { key: mockState.fixStatusCategory },
     },
@@ -261,21 +278,12 @@ const api = {
         if (path.startsWith('/rest/api/3/search/jql')) {
           return response({
             issues: [{
-              id: '10001',
-              key: 'RL-1',
+              ...customerIssue(),
               fields: {
-                summary: 'Customer issue',
-                status: { name: 'Open' },
-                issuetype: { id: '100', name: 'Customer Bug' },
-                issuelinks: mockState.customerLinks
-                  ? [{
-                    id: 'link-1',
-                    type: { id: 'link-type-1', name: 'relates to' },
-                    inwardIssue: { key: 'RL-2' },
-                  }]
-                  : [],
+                ...customerIssue().fields,
+                project: { key: 'RL' },
               },
-            }],
+            }, ...copy(mockState.additionalProjectIssues)],
             isLast: true,
           });
         }
@@ -354,23 +362,191 @@ const basePayload = {
 };
 
 test('callbacks handler retains the legacy issue evidence resolver', async () => {
+  mockState.linkDirection = 'inward';
   const result = await invoke('getIssueEvidence', { issueKey: 'rl-1' });
 
   assert.equal(result.issueKey, 'RL-1');
-  assert.equal(result.summary, 'Summary unavailable');
+  assert.equal(result.summary, 'Customer issue');
   assert.deepEqual(result.linkedIssues.map((issue) => issue.key), ['RL-2']);
   assert.equal(result.linkedIssues[0].summary, 'Engineering fix');
+  assert.equal(result.linkedIssues[0].status, 'Done');
+  assert.equal(result.linkedIssues[0].statusSource, 'issue details');
+});
+
+test('linked issue status is retrieved for inward and outward links', async () => {
+  for (const linkDirection of ['inward', 'outward']) {
+    mockState.linkDirection = linkDirection;
+    const result = await invoke('getIssueEvidence', { issueKey: 'RL-1' });
+    assert.equal(result.linkedIssues[0].status, 'Done');
+    assert.equal(result.linkedIssues[0].statusSource, 'issue details');
+  }
+});
+
+test('linked issue status falls back to actual link data and otherwise explains unavailability', async () => {
+  mockState.linkedStatusName = null;
+  mockState.embeddedLinkedStatusName = 'In Progress';
+  const fallback = await invoke('getIssueEvidence', { issueKey: 'RL-1' });
+  assert.equal(fallback.linkedIssues[0].status, 'In Progress');
+  assert.equal(fallback.linkedIssues[0].statusSource, 'issue link');
+
+  mockState.embeddedLinkedStatusName = null;
+  const unavailable = await invoke('getIssueEvidence', { issueKey: 'RL-1' });
+  assert.equal(unavailable.linkedIssues[0].status, 'Unavailable');
+  assert.match(unavailable.linkedIssues[0].statusUnavailableReason, /without fields\.status\.name/);
 });
 
 test('getCallbackData accepts the issue panel current issue key', async () => {
   mockState.kvs.set('release-loop:customer-issue-types:RL', ['100']);
+  mockState.kvs.set('release-loop:customer-reported-issue-ids:RL', ['10001']);
   const result = await invoke('getCallbackData', { issueKey: 'RL-1' });
 
   assert.deepEqual(result.customerIssues.map((issue) => issue.key), ['RL-1']);
 });
 
+test('legacy issue-type settings remain readable but do not designate customer issues', async () => {
+  mockState.kvs.set('release-loop:customer-issue-types:RL', ['100']);
+  const result = await invoke('getCallbackData', {});
+
+  assert.deepEqual(result.customerIssues, []);
+  assert.deepEqual(result.legacyIssueTypes, [{ id: '100', name: 'Customer Bug' }]);
+  assert.equal(result.classificationRequired, true);
+});
+
+test('legacy issue-type settings cannot authorize fix confirmation without per-issue designation', async () => {
+  mockState.kvs.set('release-loop:customer-issue-types:RL', ['100']);
+  const result = await invoke('setFixConfirmation', {
+    ...basePayload,
+    confirmed: true,
+  });
+
+  assert.match(result.error, /not classified as a customer-reported issue/);
+  assert.equal(mockState.sql.size, 0);
+  assert.equal(mockState.kvs.has('release-loop:confirmations:RL:RL-1'), false);
+});
+
+test('project linked issue status uses detail response then link payload, and reports missing status', async () => {
+  mockState.kvs.set('release-loop:customer-reported-issue-ids:RL', ['10001']);
+  mockState.linkedStatusName = null;
+  mockState.embeddedLinkedStatusName = 'In Progress';
+  const fallback = await invoke('getCallbackData', {});
+  assert.equal(fallback.customerIssues[0].fixes[0].status, 'In Progress');
+  assert.equal(fallback.customerIssues[0].fixes[0].statusSource, 'issue link');
+
+  mockState.embeddedLinkedStatusName = null;
+  const unavailable = await invoke('getCallbackData', {});
+  assert.equal(unavailable.customerIssues[0].fixes[0].status, 'Unavailable');
+  assert.match(unavailable.customerIssues[0].fixes[0].statusUnavailableReason, /without fields\.status\.name/);
+});
+
+test('only project administrators can designate customer-reported issues', async () => {
+  mockState.permission = false;
+  const result = await invoke('setCustomerIssueDesignation', {
+    issueKey: 'RL-1',
+    isCustomerReported: true,
+  }, 'regular-user');
+
+  assert.match(result.error, /Project administrator permission is required/);
+  assert.equal(mockState.kvs.has('release-loop:customer-reported-issue-ids:RL'), false);
+});
+
+test('customer designation is per issue even when all issues share the same Jira type', async () => {
+  mockState.additionalProjectIssues = [
+    {
+      id: '10002',
+      key: 'RL-2',
+      fields: {
+        project: { key: 'RL' },
+        summary: 'Engineering fix',
+        issuetype: { id: '100', name: 'Customer Bug' },
+        issuelinks: [{ inwardIssue: { key: 'RL-1' } }],
+      },
+    },
+    {
+      id: '10003',
+      key: 'RL-3',
+      fields: {
+        project: { key: 'RL' },
+        summary: 'Another customer report',
+        issuetype: { id: '100', name: 'Customer Bug' },
+        issuelinks: [],
+      },
+    },
+  ];
+  seedSqlConfirmedState();
+  assert.equal((await invoke('setCustomerIssueDesignation', {
+    issueKey: 'RL-1',
+    isCustomerReported: true,
+  })).ok, true);
+  assert.equal((await invoke('setCustomerIssueDesignation', {
+    issueKey: 'RL-3',
+    isCustomerReported: true,
+  })).ok, true);
+
+  const result = await invoke('getCallbackData', {});
+  assert.deepEqual(
+    result.customerIssues.map((issue) => issue.key),
+    ['RL-1', 'RL-3']
+  );
+  assert.deepEqual(
+    result.projectIssues.map((issue) => [issue.key, issue.designation]),
+    [
+      ['RL-1', 'customer-reported'],
+      ['RL-2', 'engineering-fix'],
+      ['RL-3', 'customer-reported'],
+    ]
+  );
+});
+
+test('designation rejects a reverse-linked reciprocal primary entry', async () => {
+  mockState.additionalProjectIssues = [{
+    id: '10002',
+    key: 'RL-2',
+    fields: {
+      project: { key: 'RL' },
+      summary: 'Engineering fix',
+      issuetype: { id: '100', name: 'Customer Bug' },
+      issuelinks: [{ inwardIssue: { key: 'RL-1' } }],
+    },
+  }];
+  mockState.kvs.set('release-loop:customer-reported-issue-ids:RL', ['10001']);
+
+  const result = await invoke('setCustomerIssueDesignation', {
+    issueKey: 'RL-2',
+    isCustomerReported: true,
+  });
+
+  assert.match(result.error, /linked to already designated customer issue RL-1/);
+  assert.deepEqual(
+    mockState.kvs.get('release-loop:customer-reported-issue-ids:RL'),
+    ['10001']
+  );
+});
+
+test('removing designation preserves SQL evidence and append-only KVS audit history', async () => {
+  seedActiveSqlAttestation();
+  const historyBefore = await readCommittedEvidenceEventHistory('RL', '10001', '10002');
+  const result = await invoke('setCustomerIssueDesignation', {
+    issueKey: 'RL-1',
+    isCustomerReported: false,
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    mockState.kvs.get('release-loop:customer-reported-issue-ids:RL'),
+    []
+  );
+  assert.equal(mockState.sql.size, 1);
+  assert.deepEqual(
+    await readCommittedEvidenceEventHistory('RL', '10001', '10002'),
+    historyBefore
+  );
+  const refreshed = await invoke('getCallbackData', {});
+  assert.deepEqual(refreshed.customerIssues, []);
+});
+
 const seedLegacyConfirmation = () => {
   mockState.kvs.set('release-loop:customer-issue-types:RL', ['100']);
+  mockState.kvs.set('release-loop:customer-reported-issue-ids:RL', ['10001']);
   mockState.kvs.set('release-loop:confirmations:RL:RL-1', ['RL-2']);
 };
 
@@ -396,6 +572,7 @@ const seedSqlConfirmedState = ({
     legacy_seeded: 0,
   });
   mockState.kvs.set('release-loop:customer-issue-types:RL', ['100']);
+  mockState.kvs.set('release-loop:customer-reported-issue-ids:RL', ['10001']);
   mockState.kvs.set('release-loop:confirmations:RL:RL-1', ['RL-2']);
 };
 
@@ -518,6 +695,10 @@ afterEach(() => {
   mockState.permission = true;
   mockState.permissionFailure = false;
   mockState.customerLinks = true;
+  mockState.linkDirection = 'inward';
+  mockState.embeddedLinkedStatusName = null;
+  mockState.linkedStatusName = 'Done';
+  mockState.additionalProjectIssues = [];
   mockState.fixStatusId = 'done';
   mockState.fixStatusCategory = 'done';
   mockState.fixResolution = null;
@@ -664,7 +845,7 @@ test('fix unconfirmation remains available without admin permission when no comp
 });
 
 test('fix confirmation requires a currently valid Jira link', async () => {
-  mockState.kvs.set('release-loop:customer-issue-types:RL', ['100']);
+  mockState.kvs.set('release-loop:customer-reported-issue-ids:RL', ['10001']);
   mockState.customerLinks = false;
 
   const result = await invoke('setFixConfirmation', {
@@ -753,6 +934,9 @@ test('getCallbackData only counts a current active SQL attestation and permits n
   const result = await invoke('getCallbackData', {});
 
   assert.equal(result.customerIssues[0].verdict, 'Fix Released');
+  assert.match(result.customerIssues[0].reason, /active Release Loop completion attestation/);
+  assert.doesNotMatch(result.customerIssues[0].reason, /successful resolution/i);
+  assert.match(result.customerIssues[0].reason, /does not assert that Jira Resolution is set/);
   assert.equal(result.customerIssues[0].fixes[0].completionAttestationStatus, 'active');
   assert.equal(result.customerIssues[0].fixes[0].resolution, null);
   assert.equal(

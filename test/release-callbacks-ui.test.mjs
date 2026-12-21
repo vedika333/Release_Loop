@@ -106,5 +106,9 @@ test('issue panel uses the callbacks resource and resolver without the stale res
     'utf8'
   );
   assert.match(callbacksFrontend, /invoke\('getIssueEvidence', \{ issueKey \}\)/);
+  assert.match(callbacksFrontend, /setCustomerIssueDesignation/);
+  assert.match(callbacksFrontend, /Engineering fix \(human-confirmed\)/);
+  assert.match(callbacksFrontend, /Status unavailable:/);
+  assert.doesNotMatch(callbacksFrontend, /invoke\('setCustomerIssueTypes'/);
   assert.match(callbacksFrontend, /Current issue evidence/);
 });

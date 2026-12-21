@@ -22,7 +22,33 @@ export function deduplicateSearchIssues(issues) {
       ...(issue.fields?.issuelinks || []),
     ]) {
       const linkedKey = link.inwardIssue?.key || link.outwardIssue?.key;
-      if (linkedKey && !links.has(linkedKey)) links.set(linkedKey, link);
+      if (!linkedKey) continue;
+      const previousLink = links.get(linkedKey);
+      if (!previousLink) {
+        links.set(linkedKey, link);
+        continue;
+      }
+
+      const direction = previousLink.inwardIssue ? 'inwardIssue' : 'outwardIssue';
+      const previousLinked = previousLink[direction];
+      const nextLinked = link.inwardIssue || link.outwardIssue;
+      const previousFields = previousLinked.fields || {};
+      const nextFields = nextLinked.fields || {};
+      links.set(linkedKey, {
+        ...previousLink,
+        [direction]: {
+          ...previousLinked,
+          ...nextLinked,
+          fields: {
+            ...previousFields,
+            ...nextFields,
+            status: {
+              ...(previousFields.status || {}),
+              ...(nextFields.status || {}),
+            },
+          },
+        },
+      });
     }
     unique.set(issue.key, {
       ...existing,
@@ -39,24 +65,36 @@ export function deduplicateSearchIssues(issues) {
 }
 
 export function getLinkedIssues(issue) {
-  const seen = new Set();
-  return (issue.fields?.issuelinks || []).flatMap((link) => {
+  const linkedByKey = new Map();
+  for (const link of issue.fields?.issuelinks || []) {
     const linked = link.inwardIssue || link.outwardIssue;
-    if (!linked?.key || seen.has(linked.key)) return [];
-    seen.add(linked.key);
-    return [{
+    if (!linked?.key) continue;
+    const linkedFields = linked.fields || {};
+    const statusName = linkedFields.status?.name || null;
+    const existing = linkedByKey.get(linked.key);
+    if (existing) {
+      if (!existing.statusName && statusName) existing.statusName = statusName;
+      if (!existing.summary && linkedFields.summary) {
+        existing.summary = linkedFields.summary;
+      }
+      continue;
+    }
+    linkedByKey.set(linked.key, {
       key: linked.key,
       linkType: link.type?.name || 'Unknown link type',
-    }];
-  });
+      summary: linkedFields.summary || null,
+      statusName,
+    });
+  }
+  return Array.from(linkedByKey.values());
 }
 
-export function filterCustomerIssues(issues, selectedIssueTypeIds) {
-  const selectedIds = new Set(
-    (selectedIssueTypeIds || []).map((id) => String(id))
+export function filterCustomerIssues(issues, designatedIssueIds) {
+  const designatedIds = new Set(
+    (designatedIssueIds || []).map((id) => String(id))
   );
   return issues.filter((issue) =>
-    selectedIds.has(String(issue.fields?.issuetype?.id ?? ''))
+    designatedIds.has(String(issue.id ?? ''))
   );
 }
 
@@ -152,7 +190,9 @@ export function calculateVerdict(
   if (releasedFixes.length === confirmedFixes.length) {
     return {
       verdict: 'Fix Released',
-      reason: 'Every confirmed fix has a successful resolution, is in the Done status category, and has at least one Fix Version marked Released.',
+      reason: requireCompletionAttestation
+        ? 'Every confirmed fix has an active Release Loop completion attestation, is in the Done status category, and has at least one Fix Version marked Released. This does not assert that Jira Resolution is set.'
+        : 'Every confirmed fix has a successful Jira Resolution, is in the Done status category, and has at least one Fix Version marked Released.',
       releasedVersions: Array.from(new Set(
         releasedFixes.flatMap((fix) =>
           fix.fixVersions

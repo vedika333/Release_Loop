@@ -88,20 +88,27 @@ const getIssueEvidence = async (req) => {
       throw new Error(`Jira returned no fields for issue ${issueKey}.`);
     }
 
-    const linkedKeys = (fields.issuelinks || [])
-      .map((link) => {
-        const linked = link.inwardIssue || link.outwardIssue;
-        if (!linked?.key) {
-          return null;
+    const linkedByKey = new Map();
+    for (const link of fields.issuelinks || []) {
+      const linked = link.inwardIssue || link.outwardIssue;
+      if (!linked?.key) continue;
+      const existing = linkedByKey.get(linked.key);
+      const linkStatus = linked.fields?.status?.name || null;
+      if (existing) {
+        if (!existing.statusName && linkStatus) existing.statusName = linkStatus;
+        if (existing.summary === 'Summary unavailable' && linked.fields?.summary) {
+          existing.summary = linked.fields.summary;
         }
-
-        return {
-          key: linked.key,
-          summary: linked.fields?.summary || 'Summary unavailable',
-          linkType: link.type?.name || 'Unknown link type'
-        };
-      })
-      .filter(Boolean);
+        continue;
+      }
+      linkedByKey.set(linked.key, {
+        key: linked.key,
+        summary: linked.fields?.summary || 'Summary unavailable',
+        statusName: linkStatus,
+        linkType: link.type?.name || 'Unknown link type'
+      });
+    }
+    const linkedKeys = Array.from(linkedByKey.values());
 
     console.info('Release Loop: linked issues found', issueKey, linkedKeys.length);
 
@@ -116,9 +123,12 @@ const getIssueEvidence = async (req) => {
           );
 
           if (!linkedResponse.ok) {
+            const failure = describeJiraFailure(linked.key, linkedResponse.status);
             return {
               ...linked,
-              error: describeJiraFailure(linked.key, linkedResponse.status)
+              status: 'Unavailable',
+              statusUnavailableReason: failure,
+              error: failure,
             };
           }
 
@@ -126,10 +136,16 @@ const getIssueEvidence = async (req) => {
             throw new Error(`Jira returned no fields for issue ${linked.key}.`);
           }
 
+          const jiraStatusName = data.fields.status?.name || null;
+          const status = jiraStatusName || linked.statusName;
           return {
             key: data.key,
             summary: data.fields.summary || linked.summary,
-            status: data.fields.status?.name || null,
+            status: status || 'Unavailable',
+            statusSource: jiraStatusName ? 'issue details' : linked.statusName ? 'issue link' : null,
+            statusUnavailableReason: status
+              ? null
+              : `Jira returned linked issue ${linked.key} without fields.status.name, and the issue-link payload contained no status.`,
             resolution: data.fields.resolution?.name || null,
             fixVersions: (data.fields.fixVersions || []).map((version) => ({
               name: version.name,
@@ -141,7 +157,12 @@ const getIssueEvidence = async (req) => {
         } catch (error) {
           const message = getErrorMessage(error);
           console.error('Release Loop: linked issue request failed', linked.key, message);
-          return { ...linked, error: message };
+          return {
+            ...linked,
+            status: 'Unavailable',
+            statusUnavailableReason: message,
+            error: message,
+          };
         }
       })
     );
