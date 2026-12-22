@@ -5,6 +5,14 @@ import {
   assertCompletionMutationSucceeded,
   getCompletionControlState,
 } from '../src/frontend/release-callbacks/completion-attestation-ui.mjs';
+import {
+  assertCallbackMutationSucceeded,
+  getCallbackActionAvailability,
+  getCallbackEvidenceWarning,
+  getCallbackQueueRows,
+  hasUnsavedCallbackDraft,
+  isCallbackEvidenceWarning,
+} from '../src/frontend/release-callbacks/callback-queue-ui.mjs';
 
 const controls = (overrides = {}) => getCompletionControlState({
   confirmed: true,
@@ -87,6 +95,144 @@ test('failed resolver response is surfaced instead of treated as success', () =>
   );
 });
 
+test('callback queue keeps backend priority order and loads workflow/audit data by issue ID', () => {
+  const data = {
+    customerIssues: [
+      {
+        id: '2',
+        key: 'RL-2',
+        priority: 'High',
+        verdict: 'Partial',
+        callbackEligibility: {
+          readinessState: 'ineligible',
+          readinessReason: 'A confirmed fix is not released.',
+        },
+      },
+      {
+        id: '1',
+        key: 'RL-1',
+        priority: 'Highest',
+        verdict: 'Fix Released',
+        callbackEligibility: {
+          readinessState: 'eligible',
+          readinessReason: 'All confirmed fixes are released.',
+        },
+      },
+    ],
+    callbackQueue: [
+      {
+        key: 'RL-1',
+        priority: 'Highest',
+        priorityRank: 1,
+        priorityReason: 'Highest Jira priority.',
+      },
+    ],
+  };
+  const auditHistory = [{ eventType: 'CALLBACK_CREATED' }];
+  const rows = getCallbackQueueRows(data, {
+    '1': {
+      record: { lifecycleStage: 'Draft prepared', priorityRank: 1 },
+      auditHistory,
+      loaded: true,
+    },
+    '2': { error: 'No callback record exists for this customer issue.' },
+  });
+
+  assert.deepEqual(rows.map((row) => row.key), ['RL-1', 'RL-2']);
+  assert.equal(rows[0].priorityRank, 1);
+  assert.equal(rows[0].workflow.lifecycleStage, 'Draft prepared');
+  assert.deepEqual(rows[0].auditHistory, auditHistory);
+  assert.equal(rows[1].workflowLoaded, true);
+  assert.equal(rows[1].workflow, null);
+});
+
+test('callback actions are gated by backend readiness, lifecycle, permission, and in-flight state', () => {
+  const eligibleIssue = {
+    verdict: 'Fix Released',
+    callbackEligibility: { readinessState: 'eligible' },
+  };
+  const readyRecord = { lifecycleStage: 'Ready' };
+
+  assert.equal(getCallbackActionAvailability({
+    issue: eligibleIssue,
+    workflowLoaded: true,
+    canManage: true,
+  }).canCreate, true);
+  assert.equal(getCallbackActionAvailability({
+    issue: { ...eligibleIssue, verdict: 'Partial' },
+    workflowLoaded: true,
+    canManage: true,
+  }).canCreate, false);
+  assert.equal(getCallbackActionAvailability({
+    issue: eligibleIssue,
+    workflow: readyRecord,
+    workflowLoaded: true,
+    canManage: true,
+    busy: true,
+  }).canPrepareDraft, false);
+  assert.equal(getCallbackActionAvailability({
+    issue: eligibleIssue,
+    workflow: readyRecord,
+    workflowLoaded: true,
+    canManage: false,
+  }).canPrepareDraft, false);
+  assert.equal(getCallbackActionAvailability({
+    issue: eligibleIssue,
+    workflow: { lifecycleStage: 'Contacted' },
+    workflowLoaded: true,
+    canManage: true,
+  }).canRecordResolution, true);
+});
+
+test('callback approval and contact require the visible draft to match the saved revision', () => {
+  assert.equal(hasUnsavedCallbackDraft({
+    lifecycleStage: 'Draft prepared',
+    draftContent: 'Saved draft.',
+  }, 'Edited but not saved.'), true);
+  assert.equal(hasUnsavedCallbackDraft({
+    lifecycleStage: 'Approved',
+    draftContent: 'Saved draft.',
+  }, 'Saved draft.'), false);
+  assert.equal(hasUnsavedCallbackDraft({
+    lifecycleStage: 'Ready',
+    draftContent: null,
+  }, 'New draft.'), false);
+});
+
+test('callback queue surfaces evidence invalidation and does not treat resolver failures as success', () => {
+  const invalidation = {
+    eventType: 'CALLBACK_APPROVAL_INVALIDATED',
+    details: { reason: 'Release evidence changed after approval.' },
+  };
+  assert.equal(
+    getCallbackEvidenceWarning(
+      { callbackEligibility: { readinessState: 'eligible' } },
+      { lifecycleStage: 'Ready' },
+      [invalidation]
+    ),
+    'Release evidence changed after approval.'
+  );
+  assert.equal(isCallbackEvidenceWarning('Callback approval was invalidated.'), true);
+  assert.equal(isCallbackEvidenceWarning('Permission lookup failed.'), false);
+  assert.match(
+    getCallbackEvidenceWarning(
+      {
+        callbackEvidenceFingerprint: 'new-evidence',
+        callbackEligibility: { readinessState: 'eligible' },
+      },
+      { evidenceFingerprint: 'saved-evidence', lifecycleStage: 'Draft prepared' }
+    ),
+    /differs from the saved callback snapshot/
+  );
+  assert.throws(
+    () => assertCallbackMutationSucceeded({ error: 'Stale evidence.' }, 'approve'),
+    /Stale evidence/
+  );
+  assert.doesNotThrow(() =>
+    assertCallbackMutationSucceeded({ ok: true }, 'approve')
+  );
+});
+
 test('issue panel uses the callbacks resource and resolver without the stale resource wiring', () => {
   const manifest = readFileSync(new URL('../manifest.yml', import.meta.url), 'utf8');
   const issuePanel = manifest.match(
@@ -111,4 +257,42 @@ test('issue panel uses the callbacks resource and resolver without the stale res
   assert.match(callbacksFrontend, /Status unavailable:/);
   assert.doesNotMatch(callbacksFrontend, /invoke\('setCustomerIssueTypes'/);
   assert.match(callbacksFrontend, /Current issue evidence/);
+});
+
+test('project page routes to the callback queue and uses existing workflow resolvers', () => {
+  const manifest = readFileSync(new URL('../manifest.yml', import.meta.url), 'utf8');
+  const projectPage = manifest.match(
+    /  jira:projectPage:\s*([\s\S]*?)\n\n  sql:/
+  )?.[1];
+  assert.ok(projectPage, 'jira:projectPage module must exist');
+  assert.match(projectPage, /resource: release-callbacks\/entry/);
+  assert.match(projectPage, /function: callbacksfn/);
+
+  const entry = readFileSync(
+    new URL('../src/frontend/release-callbacks/release-callbacks.jsx', import.meta.url),
+    'utf8'
+  );
+  const queue = readFileSync(
+    new URL('../src/frontend/release-callbacks/callback-queue.jsx', import.meta.url),
+    'utf8'
+  );
+  assert.match(entry, /extension\.project\?\.key/);
+  assert.match(entry, /<CallbackQueue projectKey=/);
+  for (const resolverName of [
+    'getCallbackData',
+    'getCallbackWorkflowRecord',
+    'createCallback',
+    'prepareCallbackDraft',
+    'approveCallbackDraft',
+    'recordCallbackContact',
+    'recordCallbackResolution',
+  ]) {
+    assert.match(queue, new RegExp(resolverName));
+  }
+  assert.match(queue, /assertCallbackMutationSucceeded/);
+  assert.match(queue, /isCallbackEvidenceWarning/);
+  assert.match(queue, /inFlightRows\.current\.has/);
+  assert.match(queue, /Project administrator permission could not be verified/);
+  assert.match(queue, /Drafts are\s+for review only and are never sent by this app/);
+  assert.match(queue, /Audit history/);
 });

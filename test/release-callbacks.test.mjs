@@ -1073,6 +1073,10 @@ test('getCallbackData only counts a current active SQL attestation and permits n
 
   assert.equal(result.customerIssues[0].verdict, 'Fix Released');
   assert.equal(result.customerIssues[0].callbackEligibility.readinessState, 'eligible');
+  assert.match(
+    result.customerIssues[0].callbackEvidenceFingerprint,
+    /^[0-9a-f]{64}$/
+  );
   assert.equal(result.callbackQueue[0].key, 'RL-1');
   assert.equal(result.callbackQueue[0].priorityRank, 1);
   assert.match(result.customerIssues[0].reason, /active Release Loop completion attestation/);
@@ -1282,6 +1286,22 @@ test('callback lifecycle follows Ready, Draft Prepared, Approved, Contacted, Cus
   assert.ok(history.every((event) => Number.isSafeInteger(event.recordedAtMs)));
   assert.equal(history[3].details.contactNote, 'Human operator recorded a customer call.');
   assert.equal(history[4].details.resolutionNote, 'Customer confirmed the issue is resolved.');
+});
+
+test('callback workflow read resolver returns audit history only to a project administrator', async () => {
+  const created = await createCallback();
+  const readable = await invoke('getCallbackWorkflowRecord', {
+    customerIssueId: created.record.customerIssueId,
+  });
+  assert.equal(readable.record.lifecycleStage, 'Ready');
+  assert.equal(readable.auditHistory.length, 1);
+  assert.equal(readable.auditHistory[0].eventType, 'CALLBACK_CREATED');
+
+  mockState.permission = false;
+  const denied = await invoke('getCallbackWorkflowRecord', {
+    customerIssueId: created.record.customerIssueId,
+  }, 'regular-user');
+  assert.match(denied.error, /Project administrator permission is required/);
 });
 
 test('callback transitions reject skipped stages and missing human contact or resolution details', async () => {

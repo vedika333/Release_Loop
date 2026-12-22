@@ -16,6 +16,7 @@ import {
   assertCompletionMutationSucceeded,
   getCompletionControlState,
 } from './completion-attestation-ui.mjs';
+import CallbackQueue from './callback-queue.jsx';
 
 const getErrorMessage = (error) =>
   error instanceof Error ? error.message : String(error);
@@ -44,7 +45,7 @@ const getCompletionStatusLabel = (status) => {
   return labels[status] || 'Unable to verify';
 };
 
-const App = () => {
+const IssuePanelApp = () => {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -761,6 +762,76 @@ const App = () => {
       {notReadyIssues.length
         ? notReadyIssues.map((issue) => renderIssue(issue, false))
         : <Text>No issues need attention.</Text>}
+    </Stack>
+  );
+};
+
+const App = () => {
+  const [surface, setSurface] = useState({ status: 'loading' });
+
+  useEffect(() => {
+    let active = true;
+    const resolveSurface = async () => {
+      try {
+        const context = await withTimeout(
+          view.getContext(),
+          CONTEXT_TIMEOUT_MS,
+          'Timed out while reading the Jira project or issue context.'
+        );
+        const extension = context?.extension || {};
+        const issueKey = extension.issue?.key;
+        const projectKey = extension.project?.key || extension.projectKey;
+
+        if (active && issueKey) {
+          setSurface({ status: 'issue' });
+        } else if (active && projectKey) {
+          setSurface({ status: 'project', projectKey });
+        } else if (active) {
+          setSurface({
+            status: 'error',
+            error: 'Could not identify the current Jira project or issue.',
+          });
+        }
+      } catch (contextError) {
+        if (active) {
+          setSurface({
+            status: 'error',
+            error: getErrorMessage(contextError),
+          });
+        }
+      }
+    };
+
+    void resolveSurface();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (surface.status === 'loading') {
+    return (
+      <Stack space="space.200">
+        <Heading size="medium">Release Callbacks</Heading>
+        <Spinner />
+        <Text>Reading Jira context...</Text>
+      </Stack>
+    );
+  }
+
+  if (surface.status === 'project') {
+    return <CallbackQueue projectKey={surface.projectKey} />;
+  }
+
+  if (surface.status === 'issue') {
+    return <IssuePanelApp />;
+  }
+
+  return (
+    <Stack space="space.200">
+      <Heading size="medium">Release Callbacks</Heading>
+      <SectionMessage appearance="error">
+        <Text>{surface.error}</Text>
+      </SectionMessage>
     </Stack>
   );
 };

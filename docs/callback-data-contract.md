@@ -114,6 +114,24 @@ the committed event.
   active completion-approval event ID is included. The draft fingerprint is
   SHA-256 over the exact stored draft text.
 
+## Project queue UI (Milestone 1.3D)
+
+- The existing Jira project page uses the callback resource and the existing
+  `getCallbackData`, `getCallbackWorkflowRecord`, and lifecycle resolvers. The
+  project context, not a frontend-supplied project key, scopes backend reads
+  and writes.
+- Eligible issues are shown first in the backend's priority order; other
+  designated customer issues remain visible with their current eligibility
+  reason. Workflow stage, draft revision, approval details, and recent audit
+  events are shown when the project-admin-protected workflow read succeeds.
+- The evidence resolver also returns its existing workflow fingerprint for each
+  customer issue. The UI compares this opaque value with the saved callback
+  fingerprint to warn about changed evidence without reimplementing evidence or
+  verdict calculations.
+- Create, draft, approval, contact, and resolution actions are explicit human
+  interactions. UI permission checks only control presentation; every write
+  is authorized and revalidated by the backend. The UI never sends a draft.
+
 ## Assumptions and deferred decisions
 
 - The project key and Jira issue ID form the stable record identity, matching

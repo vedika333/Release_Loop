@@ -1554,6 +1554,17 @@ export async function getCallbackDataForProject(
         reason: verdict.reason,
         releasedVersions: verdict.releasedVersions || [],
         callbackEligibility,
+        callbackEvidenceFingerprint:
+          issue.id === undefined || issue.id === null
+            ? null
+            : createCallbackEvidenceFingerprint(projectKey, {
+              id: String(issue.id),
+              key: issue.key,
+              confirmedFixKeys,
+              fixes,
+              verdict: verdict.verdict,
+              callbackEligibility,
+            }),
       };
     });
     const callbackQueue = prioritizeCallbackIssues(assessedCustomerIssues);
