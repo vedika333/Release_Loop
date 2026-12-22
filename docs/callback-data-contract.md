@@ -26,8 +26,9 @@ non-empty reasons and actors, key lengths, a 64-character hexadecimal
 fingerprint, non-negative revisions/timestamps/versions, positive one-based
 priority ranks, and the requirement that stages after `Ready` have a positive
 draft revision. SQL retains `NOT NULL` and defaults but does not rely on
-`CHECK` constraints. Transition authorization and transition ordering are
-deferred to the callback service milestone.
+`CHECK` constraints. Migration v3 adds persisted draft content and fields that
+bind a human approval to the draft revision, draft fingerprint, and evidence
+fingerprint.
 
 ## Stored fields
 
@@ -43,6 +44,10 @@ deferred to the callback service milestone.
 | `updated_actor`, `updated_at_ms` | Last updater and UTC epoch-millisecond timestamp |
 | `state_version` | Non-negative optimistic-concurrency version |
 | `latest_audit_event_key` | Pointer to the latest append-only KVS audit event |
+| `draft_content` | Persisted human-review draft; never sent automatically |
+| `approved_draft_revision`, `approved_evidence_fingerprint` | Exact draft revision and release snapshot covered by approval |
+| `approved_draft_fingerprint` | SHA-256 fingerprint of the exact approved draft text |
+| `approval_actor`, `approval_at_ms` | Human approver identity and approval time |
 
 The queue index starts with project and readiness state, then priority and
 creation time, to support project-scoped queue reads. The audit pointer is not
@@ -75,15 +80,47 @@ the committed event.
   returns an error or an `unverified` verdict and cannot make a callback
   eligible.
 
+## Workflow backend (Milestone 1.3C)
+
+- `createCallback` persists an eligible issue at `Ready` and appends the
+  initial audit event. Draft preparation, approval, contact recording, and
+  resolution recording are separate project-admin-only actions.
+- Allowed lifecycle progression is `Ready` → `Draft prepared` → `Approved` →
+  `Contacted` → `Customer resolved`. Draft edits are explicit: they increment
+  the revision, return an approved callback to `Draft prepared`, and clear its
+  approval binding. A detected evidence change after approval is audited,
+  clears the draft and approval, and returns the record to `Ready`; a new
+  draft and approval are required.
+- Every create or transition fetches current Jira/release evidence through the
+  existing evidence service and eligibility engine. Stale, partial,
+  unverified, or unreleased evidence blocks the requested action. Approval
+  records the exact draft revision plus SHA-256 fingerprints of the draft and
+  canonicalized current release evidence; contact and resolution require that
+  binding to remain current.
+- `state_version` is checked with SQL compare-and-swap. Sequential duplicate
+  requests return the existing state without adding another audit event.
+- Callback audit events are append-only KVS records linked by
+  `previousEventKey`; the SQL row points to the committed tail. Audit reads
+  verify the event hash, identity, key, version sequence, lifecycle tail, and
+  evidence fingerprint. Events left behind by a failed SQL write are not part
+  of the committed chain.
+- Contact and resolution are explicit human-recorded actions with audit
+  notes. Drafts are limited to 16 KiB so their immutable audit copy remains
+  within Forge storage limits. The backend has no customer-message sending
+  behavior.
+- The evidence fingerprint is SHA-256 over stable JSON containing project and
+  customer identity, the current verdict/readiness, and sorted confirmed-fix
+  status, resolution, released-version, and active-attestation evidence. The
+  active completion-approval event ID is included. The draft fingerprint is
+  SHA-256 over the exact stored draft text.
+
 ## Assumptions and deferred decisions
 
 - The project key and Jira issue ID form the stable record identity, matching
   the existing evidence-state keying convention. A Jira project-key rename
   policy is not defined here.
-- Fingerprints are 64-character SHA-256 hex values. Which evidence fields are
-  canonicalized and hashed remains for the callback service milestone.
-- This migration stores draft revision metadata, not draft text. Draft content
-  storage and retention must be decided before implementing draft preparation.
+- Draft text is retained in SQL and in immutable audit history; retention and
+  deletion policy are not implemented here.
 - Actor columns accept an actor identifier. The representation of an
   automated invalidation actor versus a human Forge account ID remains to be
   finalized with the audit-event contract.

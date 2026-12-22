@@ -52,7 +52,7 @@ const evidenceMigrationSql = `
 `;
 
 test('keeps the existing evidence migration and adds a separately versioned callback migration', () => {
-  assert.equal(migrations.length, 2);
+  assert.equal(migrations.length, 3);
   assert.equal(migrations[0].name, 'v1-create-release-loop-evidence-state');
   assert.equal(
     normalizeSql(migrations[0].statement),
@@ -65,6 +65,11 @@ test('keeps the existing evidence migration and adds a separately versioned call
   );
   assert.doesNotMatch(migrations[1].statement, /release_loop_evidence_state/);
   assert.doesNotMatch(migrations[1].statement, /\b(?:ALTER|DROP|DELETE)\b/i);
+  assert.equal(migrations[2].name, 'v3-add-callback-workflow-fields');
+  assert.match(
+    normalizeSql(migrations[2].statement),
+    /^ALTER TABLE release_loop_callbacks /
+  );
 });
 
 test('callback migration keeps required fields, defaults, identity, and queue index without CHECK constraints', () => {
@@ -98,4 +103,19 @@ test('callback migration keeps required fields, defaults, identity, and queue in
 test('runs the existing migration chain, including the additive callback migration', async () => {
   await runEvidenceSchemaMigration();
   assert.equal(migrationRunCount, 1);
+});
+
+test('adds only draft and approval binding columns in the workflow migration', () => {
+  const { statement } = migrations[2];
+  for (const column of [
+    'draft_content TEXT NULL',
+    'approved_draft_revision INT NULL',
+    'approved_evidence_fingerprint CHAR(64) NULL',
+    'approved_draft_fingerprint CHAR(64) NULL',
+    'approval_actor VARCHAR(255) NULL',
+    'approval_at_ms BIGINT NULL',
+  ]) {
+    assert.ok(statement.includes(column), `missing callback workflow field ${column}`);
+  }
+  assert.doesNotMatch(statement, /\b(?:DROP|DELETE)\b/i);
 });

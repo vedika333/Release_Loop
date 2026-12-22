@@ -5,6 +5,14 @@ import Resolver from '@forge/resolver';
 import { sql } from '@forge/sql';
 import { registerIssueEvidenceResolver } from './resolvers/release-loop-panel.js';
 import {
+  callbackAuditEventKey,
+  createCallbackAuditEvent,
+  createCallbackDraftFingerprint,
+  createCallbackEvidenceFingerprint,
+  validateCallbackAuditEvent,
+  validateCallbackWorkflowRecord,
+} from './callback-workflow.mjs';
+import {
   calculateVerdict,
   deduplicateSearchIssues,
   filterCustomerIssues,
@@ -41,6 +49,9 @@ const EVIDENCE_QUERY_PAGE_SIZE = 100;
 const MAX_TRANSITION_ATTEMPTS = 4;
 const MAX_AUDIT_CHAIN_HOPS = 1000;
 const EVIDENCE_STATE_TABLE = 'release_loop_evidence_state';
+const CALLBACK_TABLE = 'release_loop_callbacks';
+const MAX_CALLBACK_DRAFT_BYTES = 16_384;
+const MAX_CALLBACK_NOTE_BYTES = 4_096;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const EVIDENCE_EVENT_TYPE_SET = new Set([
   'FIX_CONFIRMED',
@@ -1077,6 +1088,7 @@ async function getCompletionAttestationDetails({
     return { status: 'invalid' };
   }
   const eventDetails = {
+    completionApprovalEventId: event.eventId,
     completionEvidenceReference: event.evidenceReference,
     completionEvidenceExplanation: event.evidenceExplanation,
     completionApprovedBy: event.actorAccountId,
@@ -1557,6 +1569,7 @@ export async function getCallbackDataForProject(
       const isCustomerReported = designatedCustomerIssueIdSet.has(String(issue.id));
       const isConfirmedEngineeringFix = confirmedEngineeringIssueKeys.has(issue.key);
       return {
+        id: issue.id === undefined || issue.id === null ? null : String(issue.id),
         key: issue.key,
         summary: issue.fields?.summary || 'Summary unavailable',
         issueType: issue.fields?.issuetype?.name || 'Unknown',
@@ -1598,6 +1611,897 @@ export async function getCallbackDataForProject(
     return { error: message };
   }
 }
+
+const CALLBACK_RECORD_COLUMNS = [
+  'project_key',
+  'customer_issue_id',
+  'lifecycle_stage',
+  'readiness_state',
+  'readiness_reason',
+  'evidence_fingerprint',
+  'verdict',
+  'draft_revision',
+  'priority_rank',
+  'priority_reason',
+  'created_actor',
+  'created_at_ms',
+  'updated_actor',
+  'updated_at_ms',
+  'state_version',
+  'latest_audit_event_key',
+  'draft_content',
+  'approved_draft_revision',
+  'approved_evidence_fingerprint',
+  'approved_draft_fingerprint',
+  'approval_actor',
+  'approval_at_ms',
+].join(', ');
+
+function parseCallbackVersion(value, field) {
+  let version;
+  if (typeof value === 'bigint') {
+    version = value;
+  } else if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    version = BigInt(value);
+  } else if (typeof value === 'string' && /^(0|[1-9]\d*)$/.test(value)) {
+    version = BigInt(value);
+  }
+  if (
+    version === undefined ||
+    version < 0n ||
+    version > 9_223_372_036_854_775_807n
+  ) {
+    throw new Error(`Callback ${field} must be a non-negative signed BIGINT.`);
+  }
+  return version;
+}
+
+function callbackRecordFromRow(row) {
+  if (!isRecord(row)) {
+    throw new Error('Forge SQL returned an invalid callback record.');
+  }
+  const record = {
+    projectKey: row.project_key,
+    customerIssueId: row.customer_issue_id,
+    lifecycleStage: row.lifecycle_stage,
+    readinessState: row.readiness_state,
+    readinessReason: row.readiness_reason,
+    evidenceFingerprint: row.evidence_fingerprint,
+    verdict: row.verdict,
+    draftRevision: typeof row.draft_revision === 'string'
+      ? Number(row.draft_revision)
+      : row.draft_revision,
+    priorityRank: typeof row.priority_rank === 'string'
+      ? Number(row.priority_rank)
+      : row.priority_rank,
+    priorityReason: row.priority_reason,
+    createdActor: row.created_actor,
+    createdAtMs: row.created_at_ms,
+    updatedActor: row.updated_actor,
+    updatedAtMs: row.updated_at_ms,
+    stateVersion: row.state_version,
+    latestAuditEventKey: row.latest_audit_event_key,
+    draftContent: row.draft_content ?? null,
+    approvedDraftRevision: row.approved_draft_revision === null ||
+      row.approved_draft_revision === undefined
+      ? null
+      : typeof row.approved_draft_revision === 'string'
+        ? Number(row.approved_draft_revision)
+        : row.approved_draft_revision,
+    approvedEvidenceFingerprint: row.approved_evidence_fingerprint ?? null,
+    approvedDraftFingerprint: row.approved_draft_fingerprint ?? null,
+    approvalActor: row.approval_actor ?? null,
+    approvalAtMs: row.approval_at_ms ?? null,
+  };
+  validateCallbackWorkflowRecord(record);
+  return record;
+}
+
+async function readCallbackRecord(projectKey, customerIssueId) {
+  const result = await sql.prepare(
+    `SELECT ${CALLBACK_RECORD_COLUMNS}
+    FROM ${CALLBACK_TABLE}
+    WHERE project_key = ? AND customer_issue_id = ?`
+  ).bindParams(projectKey, customerIssueId).execute();
+
+  if (!Array.isArray(result?.rows)) {
+    throw new Error('Forge SQL returned an unexpected callback lookup response.');
+  }
+  if (result.rows.length === 0) return null;
+  if (result.rows.length !== 1) {
+    throw new Error('Forge SQL returned duplicate callback records for one customer issue.');
+  }
+  return callbackRecordFromRow(result.rows[0]);
+}
+
+function callbackAuditEventKeyFor(event) {
+  const key = callbackAuditEventKey(event);
+  if (key.length > 768) {
+    throw new Error('Callback audit event key exceeds the supported length.');
+  }
+  return key;
+}
+
+async function readCallbackAuditEventAtKey(key, projectKey, customerIssueId) {
+  const event = await kvs.get(key);
+  if (!event) throw new Error('Callback audit event referenced by SQL was not found.');
+  validateCallbackAuditEvent(event);
+  if (
+    callbackAuditEventKeyFor(event) !== key ||
+    event.projectKey !== projectKey ||
+    event.customerIssueId !== customerIssueId
+  ) {
+    throw new Error('Callback audit event key or identity does not match the SQL record.');
+  }
+  return event;
+}
+
+export async function readCallbackAuditHistory(projectKey, customerIssueId) {
+  const record = await readCallbackRecord(projectKey, customerIssueId);
+  if (!record) return [];
+
+  const history = [];
+  const visited = new Set();
+  let eventKey = record.latestAuditEventKey;
+  let expectedVersion = parseCallbackVersion(record.stateVersion, 'stateVersion');
+
+  while (eventKey) {
+    if (history.length >= MAX_AUDIT_CHAIN_HOPS) {
+      throw new Error('Callback audit chain exceeds the supported read limit.');
+    }
+    if (visited.has(eventKey)) {
+      throw new Error('Callback audit chain contains a cycle.');
+    }
+    visited.add(eventKey);
+
+    const event = await readCallbackAuditEventAtKey(
+      eventKey,
+      projectKey,
+      customerIssueId
+    );
+    if (parseCallbackVersion(event.stateVersion, 'audit stateVersion') !== expectedVersion) {
+      throw new Error('Callback audit chain has a non-sequential state version.');
+    }
+    history.push(event);
+
+    if (!event.previousEventKey) {
+      if (expectedVersion !== 0n) {
+        throw new Error('Callback audit chain does not reach its initial event.');
+      }
+      break;
+    }
+    if (expectedVersion === 0n) {
+      throw new Error('Callback audit chain continues before its initial event.');
+    }
+    expectedVersion -= 1n;
+    eventKey = event.previousEventKey;
+  }
+
+  if (history.length === 0) {
+    throw new Error('Callback SQL record does not reference an audit event.');
+  }
+  const latestEvent = history[0];
+  if (
+    latestEvent.toStage !== record.lifecycleStage ||
+    latestEvent.draftRevision !== record.draftRevision ||
+    latestEvent.evidenceFingerprint !== record.evidenceFingerprint
+  ) {
+    throw new Error('Latest callback audit event does not match the persisted SQL record.');
+  }
+
+  return history.reverse();
+}
+
+async function appendCallbackAuditEvent(event) {
+  validateCallbackAuditEvent(event);
+  const key = callbackAuditEventKeyFor(event);
+  try {
+    await kvs.set(key, event, { keyPolicy: 'FAIL_IF_EXISTS' });
+  } catch (writeError) {
+    const existing = await kvs.get(key);
+    if (!existing || JSON.stringify(existing) !== JSON.stringify(event)) {
+      throw writeError;
+    }
+  }
+  return key;
+}
+
+function callbackSqlValues(record) {
+  return [
+    record.projectKey,
+    record.customerIssueId,
+    record.lifecycleStage,
+    record.readinessState,
+    record.readinessReason,
+    record.evidenceFingerprint,
+    record.verdict,
+    record.draftRevision,
+    record.priorityRank,
+    record.priorityReason,
+    record.createdActor,
+    record.createdAtMs,
+    record.updatedActor,
+    record.updatedAtMs,
+    String(parseCallbackVersion(record.stateVersion, 'stateVersion')),
+    record.latestAuditEventKey,
+    record.draftContent,
+    record.approvedDraftRevision,
+    record.approvedEvidenceFingerprint,
+    record.approvedDraftFingerprint,
+    record.approvalActor,
+    record.approvalAtMs,
+  ];
+}
+
+async function insertCallbackRecord(record) {
+  const columns = CALLBACK_RECORD_COLUMNS.split(', ');
+  const placeholders = columns.map(() => '?').join(', ');
+  return sql.prepare(
+    `INSERT INTO ${CALLBACK_TABLE} (${columns.join(', ')})
+    VALUES (${placeholders})`
+  ).bindParams(...callbackSqlValues(record)).execute();
+}
+
+async function updateCallbackRecord(current, next) {
+  const result = await sql.prepare(
+    `UPDATE ${CALLBACK_TABLE}
+    SET lifecycle_stage = ?, readiness_state = ?, readiness_reason = ?,
+      evidence_fingerprint = ?, verdict = ?, draft_revision = ?,
+      priority_rank = ?, priority_reason = ?, updated_actor = ?,
+      updated_at_ms = ?, state_version = ?, latest_audit_event_key = ?,
+      draft_content = ?, approved_draft_revision = ?,
+      approved_evidence_fingerprint = ?, approved_draft_fingerprint = ?,
+      approval_actor = ?, approval_at_ms = ?
+    WHERE project_key = ? AND customer_issue_id = ? AND state_version = ?`
+  ).bindParams(
+    next.lifecycleStage,
+    next.readinessState,
+    next.readinessReason,
+    next.evidenceFingerprint,
+    next.verdict,
+    next.draftRevision,
+    next.priorityRank,
+    next.priorityReason,
+    next.updatedActor,
+    next.updatedAtMs,
+    String(parseCallbackVersion(next.stateVersion, 'stateVersion')),
+    next.latestAuditEventKey,
+    next.draftContent,
+    next.approvedDraftRevision,
+    next.approvedEvidenceFingerprint,
+    next.approvedDraftFingerprint,
+    next.approvalActor,
+    next.approvalAtMs,
+    current.projectKey,
+    current.customerIssueId,
+    String(parseCallbackVersion(current.stateVersion, 'stateVersion'))
+  ).execute();
+  return result?.rows?.affectedRows;
+}
+
+async function getCurrentCallbackEvidence(projectKey, customerIssueKey) {
+  const data = await getCallbackDataForProject(projectKey, {
+    issueKey: customerIssueKey,
+    includePermissionCheck: false,
+  });
+  if (data.error) {
+    throw new Error(`Could not revalidate current release evidence: ${data.error}`);
+  }
+
+  let issue = data.customerIssues.find((candidate) =>
+    candidate.key === customerIssueKey
+  );
+  if (!issue) {
+    const projectIssue = data.projectIssues.find((candidate) =>
+      candidate.key === customerIssueKey
+    );
+    if (!projectIssue?.id) {
+      throw new Error(`${customerIssueKey} is no longer visible in project ${projectKey}.`);
+    }
+    issue = {
+      id: projectIssue.id,
+      key: projectIssue.key,
+      verdict: 'Unverified',
+      reason: 'The issue is no longer designated as a customer-reported issue.',
+      confirmedFixKeys: [],
+      fixes: [],
+      callbackEligibility: {
+        readinessState: 'ineligible',
+        readinessReason: 'The issue is no longer designated as a customer-reported issue.',
+      },
+    };
+  }
+  const queueEntry = data.callbackQueue.find((candidate) =>
+    candidate.key === customerIssueKey
+  );
+  return {
+    issue,
+    evidenceFingerprint: createCallbackEvidenceFingerprint(projectKey, issue),
+    priorityRank: queueEntry?.priorityRank ?? null,
+    priorityReason: queueEntry?.priorityReason ?? null,
+  };
+}
+
+function assertCallbackEvidenceEligible(evidence) {
+  if (
+    evidence.issue.callbackEligibility?.readinessState !== 'eligible' ||
+    evidence.issue.verdict !== 'Fix Released'
+  ) {
+    throw new Error(
+      `Callback transition blocked: ${evidence.issue.callbackEligibility?.readinessReason || evidence.issue.reason}`
+    );
+  }
+  if (!evidence.priorityRank || !evidence.priorityReason) {
+    throw new Error('Callback eligibility passed but no priority queue entry was produced.');
+  }
+}
+
+function assertCallbackIssueKey(issueKey) {
+  if (typeof issueKey !== 'string' || !/^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey)) {
+    throw new Error('A valid customer issue key is required.');
+  }
+  return issueKey;
+}
+
+function assertCallbackDraftContent(draftContent) {
+  if (
+    typeof draftContent !== 'string' ||
+    draftContent.trim().length === 0 ||
+    new TextEncoder().encode(draftContent).length > MAX_CALLBACK_DRAFT_BYTES
+  ) {
+    throw new Error(`Callback draft content must be non-empty text of at most ${MAX_CALLBACK_DRAFT_BYTES} UTF-8 bytes.`);
+  }
+  return draftContent;
+}
+
+function assertCallbackNote(note, field) {
+  if (
+    typeof note !== 'string' ||
+    note.trim().length === 0 ||
+    new TextEncoder().encode(note).length > MAX_CALLBACK_NOTE_BYTES
+  ) {
+    throw new Error(`${field} must be non-empty text of at most ${MAX_CALLBACK_NOTE_BYTES} UTF-8 bytes.`);
+  }
+  return note.trim();
+}
+
+function assertExpectedCallbackVersion(expectedVersion, record) {
+  if (expectedVersion !== parseCallbackVersion(record.stateVersion, 'stateVersion')) {
+    throw new Error('Callback state changed; refresh the record and retry with its current state_version.');
+  }
+}
+
+function hasActiveCallbackApproval(record, evidenceFingerprint) {
+  validateCallbackWorkflowRecord(record);
+  return record.approvedDraftRevision === record.draftRevision &&
+    record.approvedEvidenceFingerprint === evidenceFingerprint &&
+    record.evidenceFingerprint === evidenceFingerprint &&
+    record.approvedDraftFingerprint === createCallbackDraftFingerprint(record.draftContent);
+}
+
+async function createCallbackWorkflowRecord({ projectKey, actorAccountId, evidence }) {
+  const now = Date.now();
+  const record = {
+    projectKey,
+    customerIssueId: evidence.issue.id,
+    lifecycleStage: 'Ready',
+    readinessState: evidence.issue.callbackEligibility.readinessState,
+    readinessReason: evidence.issue.callbackEligibility.readinessReason,
+    evidenceFingerprint: evidence.evidenceFingerprint,
+    verdict: evidence.issue.verdict,
+    draftRevision: 0,
+    priorityRank: evidence.priorityRank,
+    priorityReason: evidence.priorityReason,
+    createdActor: actorAccountId,
+    createdAtMs: now,
+    updatedActor: actorAccountId,
+    updatedAtMs: now,
+    stateVersion: '0',
+    latestAuditEventKey: '',
+    draftContent: null,
+    approvedDraftRevision: null,
+    approvedEvidenceFingerprint: null,
+    approvedDraftFingerprint: null,
+    approvalActor: null,
+    approvalAtMs: null,
+  };
+  const event = createCallbackAuditEvent({
+    eventType: 'CALLBACK_CREATED',
+    projectKey,
+    customerIssueId: record.customerIssueId,
+    actorAccountId,
+    stateVersion: record.stateVersion,
+    previousEventKey: null,
+    fromStage: null,
+    toStage: record.lifecycleStage,
+    draftRevision: record.draftRevision,
+    evidenceFingerprint: record.evidenceFingerprint,
+    details: {
+      priorityRank: record.priorityRank,
+      priorityReason: record.priorityReason,
+    },
+  });
+  record.latestAuditEventKey = await appendCallbackAuditEvent(event);
+  validateCallbackWorkflowRecord(record);
+
+  try {
+    const result = await insertCallbackRecord(record);
+    if (result?.rows?.affectedRows === 1) {
+      return { record, duplicate: false };
+    }
+    const existing = await readCallbackRecord(projectKey, record.customerIssueId);
+    if (existing) return { record: existing, duplicate: true };
+    throw new Error('Forge SQL did not confirm callback record creation.');
+  } catch (writeError) {
+    const existing = await readCallbackRecord(projectKey, record.customerIssueId);
+    if (existing) return { record: existing, duplicate: true };
+    throw writeError;
+  }
+}
+
+async function commitCallbackTransition({
+  current,
+  changes,
+  eventType,
+  actorAccountId,
+  details,
+  duplicateWhen,
+}) {
+  const nextVersion = parseCallbackVersion(current.stateVersion, 'stateVersion') + 1n;
+  const next = validateCallbackWorkflowRecord({
+    ...current,
+    ...changes,
+    updatedActor: actorAccountId,
+    updatedAtMs: Date.now(),
+    stateVersion: String(nextVersion),
+  });
+  const event = createCallbackAuditEvent({
+    eventType,
+    projectKey: current.projectKey,
+    customerIssueId: current.customerIssueId,
+    actorAccountId,
+    stateVersion: next.stateVersion,
+    previousEventKey: current.latestAuditEventKey,
+    fromStage: current.lifecycleStage,
+    toStage: next.lifecycleStage,
+    draftRevision: next.draftRevision,
+    evidenceFingerprint: next.evidenceFingerprint,
+    details,
+  });
+  next.latestAuditEventKey = await appendCallbackAuditEvent(event);
+  validateCallbackWorkflowRecord(next);
+
+  let affectedRows;
+  try {
+    affectedRows = await updateCallbackRecord(current, next);
+  } catch (writeError) {
+    const persisted = await readCallbackRecord(current.projectKey, current.customerIssueId);
+    if (persisted?.latestAuditEventKey === next.latestAuditEventKey) {
+      return { record: persisted, duplicate: true };
+    }
+    throw writeError;
+  }
+
+  if (affectedRows === 1) return { record: next, duplicate: false };
+  if (affectedRows !== 0) {
+    throw new Error('Forge SQL did not report whether the callback state update was applied.');
+  }
+
+  const latest = await readCallbackRecord(current.projectKey, current.customerIssueId);
+  if (latest && duplicateWhen && await duplicateWhen(latest)) {
+    return { record: latest, duplicate: true };
+  }
+  throw new Error('Callback state changed concurrently; refresh the record and retry.');
+}
+
+async function revalidateCallbackTransition({
+  current,
+  evidence,
+  actorAccountId,
+  expectedVersion,
+}) {
+  const isEligible =
+    evidence.issue.callbackEligibility?.readinessState === 'eligible' &&
+    evidence.issue.verdict === 'Fix Released';
+  const fingerprintMatches =
+    current.evidenceFingerprint === evidence.evidenceFingerprint;
+
+  if (isEligible && fingerprintMatches) return;
+
+  if (
+    current.lifecycleStage === 'Approved' &&
+    !fingerprintMatches
+  ) {
+    assertExpectedCallbackVersion(expectedVersion, current);
+    const invalidation = await commitCallbackTransition({
+      current,
+      eventType: 'CALLBACK_APPROVAL_INVALIDATED',
+      actorAccountId,
+      changes: {
+        lifecycleStage: 'Ready',
+        readinessState: evidence.issue.callbackEligibility.readinessState,
+        readinessReason: evidence.issue.callbackEligibility.readinessReason,
+        evidenceFingerprint: evidence.evidenceFingerprint,
+        verdict: evidence.issue.verdict,
+        priorityRank: evidence.priorityRank || current.priorityRank,
+        priorityReason: evidence.priorityReason || current.priorityReason,
+        draftContent: null,
+        approvedDraftRevision: null,
+        approvedEvidenceFingerprint: null,
+        approvedDraftFingerprint: null,
+        approvalActor: null,
+        approvalAtMs: null,
+      },
+      details: {
+        reason: 'Release evidence changed after approval; a new draft and approval are required.',
+        invalidatedDraftRevision: current.approvedDraftRevision,
+        previousEvidenceFingerprint: current.approvedEvidenceFingerprint,
+        currentEvidenceFingerprint: evidence.evidenceFingerprint,
+        currentReadinessState: evidence.issue.callbackEligibility.readinessState,
+      },
+    });
+    throw new Error(
+      `Callback approval was invalidated because release evidence changed. A new draft is required; state_version is ${invalidation.record.stateVersion}.`
+    );
+  }
+
+  assertCallbackEvidenceEligible(evidence);
+  throw new Error('Release evidence changed since this callback snapshot. Prepare a new draft before continuing.');
+}
+
+async function withCallbackWrite(request, operationName, operation) {
+  const projectKey = resolveProjectKey(request.context);
+  const actorAccountId = typeof request.context?.accountId === 'string'
+    ? request.context.accountId.trim()
+    : '';
+  if (!projectKey) {
+    return { error: 'Could not identify the current Jira project from Forge context.' };
+  }
+  if (!actorAccountId) {
+    return { error: 'Forge context did not provide the acting user account ID.' };
+  }
+
+  try {
+    await assertProjectAdministrator(projectKey);
+    return await operation({ projectKey, actorAccountId, payload: request.payload || {} });
+  } catch (error) {
+    const message = getErrorMessage(error);
+    console.error(`Release Callbacks ${operationName} failed:`, projectKey, message);
+    return { error: message };
+  }
+}
+
+resolver.define('createCallback', async (request) =>
+  withCallbackWrite(request, 'creation', async ({ projectKey, actorAccountId, payload }) => {
+    const customerIssueKey = assertCallbackIssueKey(
+      typeof payload.customerIssueKey === 'string'
+        ? payload.customerIssueKey.trim().toUpperCase()
+        : ''
+    );
+    const evidence = await getCurrentCallbackEvidence(projectKey, customerIssueKey);
+    assertCallbackEvidenceEligible(evidence);
+    const existing = await readCallbackRecord(projectKey, evidence.issue.id);
+    if (existing) {
+      await readCallbackAuditHistory(projectKey, evidence.issue.id);
+      return { ok: true, duplicate: true, record: existing };
+    }
+    const created = await createCallbackWorkflowRecord({
+      projectKey,
+      actorAccountId,
+      evidence,
+    });
+    return { ok: true, duplicate: created.duplicate, record: created.record };
+  })
+);
+
+resolver.define('prepareCallbackDraft', async (request) =>
+  withCallbackWrite(request, 'draft preparation', async ({ projectKey, actorAccountId, payload }) => {
+    const customerIssueKey = assertCallbackIssueKey(
+      typeof payload.customerIssueKey === 'string'
+        ? payload.customerIssueKey.trim().toUpperCase()
+        : ''
+    );
+    const draftContent = assertCallbackDraftContent(payload.draftContent);
+    const expectedVersion = parseCallbackVersion(
+      payload.expectedStateVersion,
+      'expectedStateVersion'
+    );
+    const evidence = await getCurrentCallbackEvidence(projectKey, customerIssueKey);
+    const current = await readCallbackRecord(projectKey, evidence.issue.id);
+    if (!current) throw new Error('Create a callback record before preparing its draft.');
+    const history = await readCallbackAuditHistory(projectKey, evidence.issue.id);
+    if (current.lifecycleStage === 'Approved') {
+      await revalidateCallbackTransition({
+        current,
+        evidence,
+        actorAccountId,
+        expectedVersion,
+      });
+    } else {
+      assertCallbackEvidenceEligible(evidence);
+    }
+
+    if (
+      current.lifecycleStage === 'Draft prepared' &&
+      current.draftContent === draftContent &&
+      current.evidenceFingerprint === evidence.evidenceFingerprint
+    ) {
+      return { ok: true, duplicate: true, record: current };
+    }
+    assertExpectedCallbackVersion(expectedVersion, current);
+    if (!['Ready', 'Draft prepared', 'Approved'].includes(current.lifecycleStage)) {
+      throw new Error(`A draft cannot be prepared while callback stage is ${current.lifecycleStage}.`);
+    }
+
+    const eventType = current.lifecycleStage === 'Ready'
+      ? 'DRAFT_PREPARED'
+      : 'DRAFT_EDITED';
+    const nextDraftRevision = current.draftRevision + 1;
+    const result = await commitCallbackTransition({
+      current,
+      eventType,
+      actorAccountId,
+      changes: {
+        lifecycleStage: 'Draft prepared',
+        readinessState: evidence.issue.callbackEligibility.readinessState,
+        readinessReason: evidence.issue.callbackEligibility.readinessReason,
+        evidenceFingerprint: evidence.evidenceFingerprint,
+        verdict: evidence.issue.verdict,
+        priorityRank: evidence.priorityRank,
+        priorityReason: evidence.priorityReason,
+        draftRevision: nextDraftRevision,
+        draftContent,
+        approvedDraftRevision: null,
+        approvedEvidenceFingerprint: null,
+        approvedDraftFingerprint: null,
+        approvalActor: null,
+        approvalAtMs: null,
+      },
+      details: {
+        draftRevision: nextDraftRevision,
+        draftFingerprint: createCallbackDraftFingerprint(draftContent),
+        draftContent,
+        priorityRank: evidence.priorityRank,
+        priorityReason: evidence.priorityReason,
+        priorApprovalInvalidated: current.lifecycleStage === 'Approved',
+      },
+      duplicateWhen: async (latest) =>
+        latest.lifecycleStage === 'Draft prepared' &&
+        latest.draftContent === draftContent &&
+        latest.evidenceFingerprint === evidence.evidenceFingerprint,
+    });
+    return { ok: true, duplicate: result.duplicate, record: result.record };
+  })
+);
+
+resolver.define('approveCallbackDraft', async (request) =>
+  withCallbackWrite(request, 'draft approval', async ({ projectKey, actorAccountId, payload }) => {
+    const customerIssueKey = assertCallbackIssueKey(
+      typeof payload.customerIssueKey === 'string'
+        ? payload.customerIssueKey.trim().toUpperCase()
+        : ''
+    );
+    const expectedVersion = parseCallbackVersion(
+      payload.expectedStateVersion,
+      'expectedStateVersion'
+    );
+    const evidence = await getCurrentCallbackEvidence(projectKey, customerIssueKey);
+    const current = await readCallbackRecord(projectKey, evidence.issue.id);
+    if (!current) throw new Error('Create a callback record before approving its draft.');
+    await readCallbackAuditHistory(projectKey, evidence.issue.id);
+    await revalidateCallbackTransition({
+      current,
+      evidence,
+      actorAccountId,
+      expectedVersion,
+    });
+
+    if (
+      current.lifecycleStage === 'Approved' &&
+      hasActiveCallbackApproval(current, evidence.evidenceFingerprint)
+    ) {
+      return { ok: true, duplicate: true, record: current };
+    }
+    assertExpectedCallbackVersion(expectedVersion, current);
+    if (current.lifecycleStage !== 'Draft prepared') {
+      throw new Error(`Only a Draft prepared callback can be approved; current stage is ${current.lifecycleStage}.`);
+    }
+    if (current.evidenceFingerprint !== evidence.evidenceFingerprint) {
+      throw new Error('Release evidence changed since draft preparation. Prepare a new draft before approval.');
+    }
+
+    const approvedDraftFingerprint = createCallbackDraftFingerprint(current.draftContent);
+    const approvedAtMs = Date.now();
+    const result = await commitCallbackTransition({
+      current,
+      eventType: 'CALLBACK_APPROVED',
+      actorAccountId,
+      changes: {
+        lifecycleStage: 'Approved',
+        priorityRank: evidence.priorityRank,
+        priorityReason: evidence.priorityReason,
+        approvedDraftRevision: current.draftRevision,
+        approvedEvidenceFingerprint: evidence.evidenceFingerprint,
+        approvedDraftFingerprint,
+        approvalActor: actorAccountId,
+        approvalAtMs: approvedAtMs,
+      },
+      details: {
+        approvedDraftRevision: current.draftRevision,
+        approvedEvidenceFingerprint: evidence.evidenceFingerprint,
+        approvedDraftFingerprint,
+        priorityRank: evidence.priorityRank,
+        priorityReason: evidence.priorityReason,
+      },
+      duplicateWhen: async (latest) =>
+        latest.lifecycleStage === 'Approved' &&
+        hasActiveCallbackApproval(latest, evidence.evidenceFingerprint),
+    });
+    return { ok: true, duplicate: result.duplicate, record: result.record };
+  })
+);
+
+resolver.define('recordCallbackContact', async (request) =>
+  withCallbackWrite(request, 'customer contact recording', async ({ projectKey, actorAccountId, payload }) => {
+    const customerIssueKey = assertCallbackIssueKey(
+      typeof payload.customerIssueKey === 'string'
+        ? payload.customerIssueKey.trim().toUpperCase()
+        : ''
+    );
+    const contactNote = assertCallbackNote(payload.contactNote, 'Customer contact note');
+    const expectedVersion = parseCallbackVersion(
+      payload.expectedStateVersion,
+      'expectedStateVersion'
+    );
+    const evidence = await getCurrentCallbackEvidence(projectKey, customerIssueKey);
+    const current = await readCallbackRecord(projectKey, evidence.issue.id);
+    if (!current) throw new Error('Create a callback record before recording customer contact.');
+    const history = await readCallbackAuditHistory(projectKey, evidence.issue.id);
+    const latestEvent = history[history.length - 1];
+    if (
+      current.lifecycleStage === 'Contacted' &&
+      latestEvent?.eventType === 'CUSTOMER_CONTACT_RECORDED' &&
+      latestEvent.actorAccountId === actorAccountId &&
+      latestEvent.details.contactNote === contactNote
+    ) {
+      return { ok: true, duplicate: true, record: current };
+    }
+    await revalidateCallbackTransition({
+      current,
+      evidence,
+      actorAccountId,
+      expectedVersion,
+    });
+    assertExpectedCallbackVersion(expectedVersion, current);
+    if (current.lifecycleStage !== 'Approved') {
+      throw new Error(`Customer contact can only be recorded for an Approved callback; current stage is ${current.lifecycleStage}.`);
+    }
+    if (!hasActiveCallbackApproval(current, evidence.evidenceFingerprint)) {
+      throw new Error('The active approval does not match the current draft and release evidence.');
+    }
+
+    const result = await commitCallbackTransition({
+      current,
+      eventType: 'CUSTOMER_CONTACT_RECORDED',
+      actorAccountId,
+      changes: {
+        lifecycleStage: 'Contacted',
+        priorityRank: evidence.priorityRank,
+        priorityReason: evidence.priorityReason,
+      },
+      details: {
+        approvedDraftRevision: current.approvedDraftRevision,
+        evidenceFingerprint: evidence.evidenceFingerprint,
+        priorityRank: evidence.priorityRank,
+        contactNote,
+      },
+      duplicateWhen: async (latest) => {
+        const latestHistory = await readCallbackAuditHistory(
+          latest.projectKey,
+          latest.customerIssueId
+        );
+        const last = latestHistory[latestHistory.length - 1];
+        return latest.lifecycleStage === 'Contacted' &&
+          last?.eventType === 'CUSTOMER_CONTACT_RECORDED' &&
+          last.actorAccountId === actorAccountId &&
+          last.details.contactNote === contactNote;
+      },
+    });
+    return { ok: true, duplicate: result.duplicate, record: result.record };
+  })
+);
+
+resolver.define('recordCallbackResolution', async (request) =>
+  withCallbackWrite(request, 'customer resolution recording', async ({ projectKey, actorAccountId, payload }) => {
+    const customerIssueKey = assertCallbackIssueKey(
+      typeof payload.customerIssueKey === 'string'
+        ? payload.customerIssueKey.trim().toUpperCase()
+        : ''
+    );
+    const resolutionNote = assertCallbackNote(payload.resolutionNote, 'Customer resolution note');
+    const expectedVersion = parseCallbackVersion(
+      payload.expectedStateVersion,
+      'expectedStateVersion'
+    );
+    const evidence = await getCurrentCallbackEvidence(projectKey, customerIssueKey);
+    const current = await readCallbackRecord(projectKey, evidence.issue.id);
+    if (!current) throw new Error('Create a callback record before recording customer resolution.');
+    const history = await readCallbackAuditHistory(projectKey, evidence.issue.id);
+    const latestEvent = history[history.length - 1];
+    if (
+      current.lifecycleStage === 'Customer resolved' &&
+      latestEvent?.eventType === 'CUSTOMER_RESOLVED' &&
+      latestEvent.actorAccountId === actorAccountId &&
+      latestEvent.details.resolutionNote === resolutionNote
+    ) {
+      return { ok: true, duplicate: true, record: current };
+    }
+    await revalidateCallbackTransition({
+      current,
+      evidence,
+      actorAccountId,
+      expectedVersion,
+    });
+    assertExpectedCallbackVersion(expectedVersion, current);
+    if (current.lifecycleStage !== 'Contacted') {
+      throw new Error(`Customer resolution can only be recorded after contact; current stage is ${current.lifecycleStage}.`);
+    }
+    if (!hasActiveCallbackApproval(current, evidence.evidenceFingerprint)) {
+      throw new Error('The approval binding does not match the current draft and release evidence.');
+    }
+
+    const result = await commitCallbackTransition({
+      current,
+      eventType: 'CUSTOMER_RESOLVED',
+      actorAccountId,
+      changes: {
+        lifecycleStage: 'Customer resolved',
+        priorityRank: evidence.priorityRank,
+        priorityReason: evidence.priorityReason,
+      },
+      details: {
+        approvedDraftRevision: current.approvedDraftRevision,
+        evidenceFingerprint: evidence.evidenceFingerprint,
+        priorityRank: evidence.priorityRank,
+        resolutionNote,
+      },
+      duplicateWhen: async (latest) => {
+        const latestHistory = await readCallbackAuditHistory(
+          latest.projectKey,
+          latest.customerIssueId
+        );
+        const last = latestHistory[latestHistory.length - 1];
+        return latest.lifecycleStage === 'Customer resolved' &&
+          last?.eventType === 'CUSTOMER_RESOLVED' &&
+          last.actorAccountId === actorAccountId &&
+          last.details.resolutionNote === resolutionNote;
+      },
+    });
+    return { ok: true, duplicate: result.duplicate, record: result.record };
+  })
+);
+
+resolver.define('getCallbackWorkflowRecord', async ({ context, payload }) => {
+  const projectKey = resolveProjectKey(context);
+  const customerIssueId = typeof payload?.customerIssueId === 'string'
+    ? payload.customerIssueId.trim()
+    : '';
+  if (!projectKey) {
+    return { error: 'Could not identify the current Jira project from Forge context.' };
+  }
+  if (!customerIssueId) return { error: 'A customer issue ID is required.' };
+  try {
+    await assertProjectAdministrator(projectKey);
+    const record = await readCallbackRecord(projectKey, customerIssueId);
+    if (!record) return { error: 'No callback record exists for this customer issue.' };
+    const auditHistory = await readCallbackAuditHistory(projectKey, customerIssueId);
+    return { record, auditHistory };
+  } catch (error) {
+    const message = getErrorMessage(error);
+    console.error('Release Callbacks workflow record lookup failed:', projectKey, message);
+    return { error: message };
+  }
+});
 
 resolver.define('getCallbackData', async ({ context, payload }) => {
   const projectKey = resolveProjectKey(context);

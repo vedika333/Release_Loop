@@ -4,6 +4,7 @@ import { afterEach, mock, test } from 'node:test';
 const mockState = {
   kvs: new Map(),
   sql: new Map(),
+  callbacks: new Map(),
   permission: true,
   permissionFailure: false,
   searchFailure: false,
@@ -17,14 +18,19 @@ const mockState = {
   fixResolution: null,
   fixVersions: [{ id: '200', name: '1.0.0', released: true }],
   failNextEventWrite: false,
+  failNextCallbackAuditWrite: false,
   failNextLegacyWrite: false,
   failNextSqlUpdate: null,
+  failNextCallbackSql: null,
   selectBarrier: null,
+  callbackSelectBarrier: null,
   permissionCalls: 0,
 };
 
 const pairKey = (projectKey, customerIssueId, fixIssueId) =>
   JSON.stringify([projectKey, customerIssueId, fixIssueId]);
+const callbackKey = (projectKey, customerIssueId) =>
+  JSON.stringify([projectKey, customerIssueId]);
 
 const copy = (value) => structuredClone(value);
 
@@ -33,8 +39,16 @@ const kvs = {
     return copy(mockState.kvs.get(key));
   },
   async set(key, value, options) {
+    if (
+      key.startsWith('release-loop:callback-event:') &&
+      mockState.failNextCallbackAuditWrite
+    ) {
+      mockState.failNextCallbackAuditWrite = false;
+      throw new Error('injected callback audit write failure');
+    }
     if (key.includes('evidence-event') && mockState.failNextEventWrite) {
       mockState.failNextEventWrite = false;
+      mockState.failNextCallbackAuditWrite = false;
       throw new Error('injected KVS event write failure');
     }
     if (
@@ -102,6 +116,119 @@ function stateRowFromInsert(params) {
 }
 
 async function executeSql(query, params) {
+  if (query.includes('INSERT INTO release_loop_callbacks')) {
+    if (mockState.failNextCallbackSql === 'insert-before') {
+      mockState.failNextCallbackSql = null;
+      throw new Error('injected callback SQL insert failure');
+    }
+    const columns = [
+      'project_key',
+      'customer_issue_id',
+      'lifecycle_stage',
+      'readiness_state',
+      'readiness_reason',
+      'evidence_fingerprint',
+      'verdict',
+      'draft_revision',
+      'priority_rank',
+      'priority_reason',
+      'created_actor',
+      'created_at_ms',
+      'updated_actor',
+      'updated_at_ms',
+      'state_version',
+      'latest_audit_event_key',
+      'draft_content',
+      'approved_draft_revision',
+      'approved_evidence_fingerprint',
+      'approved_draft_fingerprint',
+      'approval_actor',
+      'approval_at_ms',
+    ];
+    const row = Object.fromEntries(columns.map((column, index) => [column, params[index]]));
+    const key = callbackKey(row.project_key, row.customer_issue_id);
+    if (mockState.callbacks.has(key)) {
+      return { rows: { affectedRows: 0 } };
+    }
+    mockState.callbacks.set(key, row);
+    if (mockState.failNextCallbackSql === 'insert-after') {
+      mockState.failNextCallbackSql = null;
+      throw new Error('injected callback SQL response loss after insert');
+    }
+    return { rows: { affectedRows: 1 } };
+  }
+
+  if (query.trimStart().startsWith('SELECT') &&
+      query.includes('FROM release_loop_callbacks')) {
+    const row = mockState.callbacks.get(callbackKey(params[0], params[1]));
+    const barrier = mockState.callbackSelectBarrier;
+    if (barrier?.remaining > 0) {
+      barrier.remaining -= 1;
+      if (barrier.remaining === 0) barrier.release();
+      await barrier.promise;
+    }
+    return { rows: row ? [copy(row)] : [] };
+  }
+
+  if (query.trimStart().startsWith('UPDATE release_loop_callbacks')) {
+    if (mockState.failNextCallbackSql === 'update-before') {
+      mockState.failNextCallbackSql = null;
+      throw new Error('injected callback SQL update failure');
+    }
+    const [
+      lifecycle_stage,
+      readiness_state,
+      readiness_reason,
+      evidence_fingerprint,
+      verdict,
+      draft_revision,
+      priority_rank,
+      priority_reason,
+      updated_actor,
+      updated_at_ms,
+      state_version,
+      latest_audit_event_key,
+      draft_content,
+      approved_draft_revision,
+      approved_evidence_fingerprint,
+      approved_draft_fingerprint,
+      approval_actor,
+      approval_at_ms,
+      project_key,
+      customer_issue_id,
+      expected_state_version,
+    ] = params;
+    const row = mockState.callbacks.get(callbackKey(project_key, customer_issue_id));
+    if (!row || row.state_version !== expected_state_version) {
+      return { rows: { affectedRows: 0 } };
+    }
+    Object.assign(row, {
+      lifecycle_stage,
+      readiness_state,
+      readiness_reason,
+      evidence_fingerprint,
+      verdict,
+      draft_revision,
+      priority_rank,
+      priority_reason,
+      updated_actor,
+      updated_at_ms,
+      state_version,
+      latest_audit_event_key,
+      draft_content,
+      approved_draft_revision,
+      approved_evidence_fingerprint,
+      approved_draft_fingerprint,
+      approval_actor,
+      approval_at_ms,
+    });
+    if (mockState.failNextCallbackSql === 'update-after') {
+      mockState.failNextCallbackSql = null;
+      throw new Error('injected callback SQL response loss after update');
+    }
+    return { rows: { affectedRows: 1 } };
+  }
+
   if (query.includes('INSERT INTO release_loop_evidence_state')) {
     const row = stateRowFromInsert(params);
     const key = pairKey(row.project_key, row.customer_issue_id, row.fix_issue_id);
@@ -347,6 +474,7 @@ const {
   evidenceEventKey,
   evidenceStateKey,
   getCallbackDataForProject,
+  readCallbackAuditHistory,
   readCommittedEvidenceEventHistory,
 } = await import('../src/release-callbacks.js');
 
@@ -698,6 +826,7 @@ const approvalPayload = {
 afterEach(() => {
   mockState.kvs.clear();
   mockState.sql.clear();
+  mockState.callbacks.clear();
   mockState.permission = true;
   mockState.permissionFailure = false;
   mockState.searchFailure = false;
@@ -713,7 +842,9 @@ afterEach(() => {
   mockState.failNextEventWrite = false;
   mockState.failNextLegacyWrite = false;
   mockState.failNextSqlUpdate = null;
+  mockState.failNextCallbackSql = null;
   mockState.selectBarrier = null;
+  mockState.callbackSelectBarrier = null;
   mockState.permissionCalls = 0;
 });
 
@@ -948,6 +1079,7 @@ test('getCallbackData only counts a current active SQL attestation and permits n
   assert.doesNotMatch(result.customerIssues[0].reason, /successful resolution/i);
   assert.match(result.customerIssues[0].reason, /does not assert that Jira Resolution is set/);
   assert.equal(result.customerIssues[0].fixes[0].completionAttestationStatus, 'active');
+  assert.match(result.customerIssues[0].fixes[0].completionApprovalEventId, /^[0-9a-f-]{36}$/i);
   assert.equal(result.customerIssues[0].fixes[0].resolution, null);
   assert.equal(
     result.customerIssues[0].fixes[0].completionEvidenceReference,
@@ -1074,4 +1206,383 @@ test('getCallbackData rechecks current Fix Version release status', async () => 
 
   assert.equal(result.customerIssues[0].verdict, 'Not Released');
   assert.equal(result.customerIssues[0].fixes[0].completionAttestationStatus, 'active');
+});
+
+const createCallback = async () => {
+  seedActiveSqlAttestation();
+  return invoke('createCallback', { customerIssueKey: 'RL-1' });
+};
+
+const callbackRecord = () => mockState.callbacks.get(callbackKey('RL', '10001'));
+
+test('callback workflow requires eligible live evidence and creates one Ready record', async () => {
+  seedSqlConfirmedState();
+  const unavailable = await invoke('createCallback', { customerIssueKey: 'RL-1' });
+  assert.match(unavailable.error, /unverified/i);
+  assert.equal(mockState.callbacks.size, 0);
+
+  const created = await createCallback();
+  assert.equal(created.ok, true);
+  assert.equal(created.record.lifecycleStage, 'Ready');
+  assert.equal(created.record.stateVersion, '0');
+  assert.match(created.record.evidenceFingerprint, /^[0-9a-f]{64}$/);
+  assert.equal(mockState.callbacks.size, 1);
+});
+
+test('callback lifecycle follows Ready, Draft Prepared, Approved, Contacted, Customer Resolved', async () => {
+  const created = await createCallback();
+  const draft = await invoke('prepareCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    draftContent: 'We have verified the fix and would like to confirm the issue is resolved.',
+    expectedStateVersion: created.record.stateVersion,
+  });
+  assert.equal(draft.record.lifecycleStage, 'Draft prepared');
+  assert.equal(draft.record.draftRevision, 1);
+
+  const approved = await invoke('approveCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    expectedStateVersion: draft.record.stateVersion,
+  });
+  assert.equal(approved.record.lifecycleStage, 'Approved');
+  assert.equal(approved.record.approvedDraftRevision, 1);
+  assert.equal(
+    approved.record.approvedEvidenceFingerprint,
+    approved.record.evidenceFingerprint
+  );
+  assert.match(approved.record.approvedDraftFingerprint, /^[0-9a-f]{64}$/);
+
+  const contacted = await invoke('recordCallbackContact', {
+    customerIssueKey: 'RL-1',
+    contactNote: 'Human operator recorded a customer call.',
+    expectedStateVersion: approved.record.stateVersion,
+  });
+  assert.equal(contacted.record.lifecycleStage, 'Contacted');
+
+  const resolved = await invoke('recordCallbackResolution', {
+    customerIssueKey: 'RL-1',
+    resolutionNote: 'Customer confirmed the issue is resolved.',
+    expectedStateVersion: contacted.record.stateVersion,
+  });
+  assert.equal(resolved.record.lifecycleStage, 'Customer resolved');
+
+  const history = await readCallbackAuditHistory('RL', '10001');
+  const persisted = await invoke('getCallbackWorkflowRecord', {
+    customerIssueId: '10001',
+  });
+  assert.equal(persisted.record.lifecycleStage, 'Customer resolved');
+  assert.equal(persisted.auditHistory.length, 5);
+  assert.deepEqual(history.map((event) => event.eventType), [
+    'CALLBACK_CREATED',
+    'DRAFT_PREPARED',
+    'CALLBACK_APPROVED',
+    'CUSTOMER_CONTACT_RECORDED',
+    'CUSTOMER_RESOLVED',
+  ]);
+  assert.ok(history.every((event) => event.actorAccountId === 'admin-1'));
+  assert.ok(history.every((event) => Number.isSafeInteger(event.recordedAtMs)));
+  assert.equal(history[3].details.contactNote, 'Human operator recorded a customer call.');
+  assert.equal(history[4].details.resolutionNote, 'Customer confirmed the issue is resolved.');
+});
+
+test('callback transitions reject skipped stages and missing human contact or resolution details', async () => {
+  const created = await createCallback();
+  const prematureApproval = await invoke('approveCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    expectedStateVersion: created.record.stateVersion,
+  });
+  assert.match(prematureApproval.error, /Only a Draft prepared callback/);
+
+  const prematureContact = await invoke('recordCallbackContact', {
+    customerIssueKey: 'RL-1',
+    contactNote: 'Tried too early.',
+    expectedStateVersion: created.record.stateVersion,
+  });
+  assert.match(prematureContact.error, /current stage is Ready/);
+
+  const prematureResolution = await invoke('recordCallbackResolution', {
+    customerIssueKey: 'RL-1',
+    resolutionNote: 'Tried too early.',
+    expectedStateVersion: created.record.stateVersion,
+  });
+  assert.match(prematureResolution.error, /only be recorded after contact/);
+  assert.equal(callbackRecord().state_version, '0');
+
+  const noContactNote = await invoke('recordCallbackContact', {
+    customerIssueKey: 'RL-1',
+    contactNote: ' ',
+    expectedStateVersion: '0',
+  });
+  assert.match(noContactNote.error, /Customer contact note must be non-empty/);
+
+  const oversizedDraft = await invoke('prepareCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    draftContent: 'x'.repeat(16_385),
+    expectedStateVersion: '0',
+  });
+  assert.match(oversizedDraft.error, /at most 16384 UTF-8 bytes/);
+  assert.equal(callbackRecord().lifecycle_stage, 'Ready');
+});
+
+test('project-admin authorization gates every callback write operation', async () => {
+  seedActiveSqlAttestation();
+  mockState.permission = false;
+  const deniedCreate = await invoke('createCallback', { customerIssueKey: 'RL-1' }, 'regular-user');
+  assert.match(deniedCreate.error, /Project administrator permission is required/);
+  assert.equal(mockState.callbacks.size, 0);
+
+  mockState.permission = true;
+  const created = await invoke('createCallback', { customerIssueKey: 'RL-1' });
+  mockState.permission = false;
+  const requests = [
+    ['prepareCallbackDraft', {
+      customerIssueKey: 'RL-1',
+      draftContent: 'Draft text.',
+      expectedStateVersion: created.record.stateVersion,
+    }],
+    ['approveCallbackDraft', {
+      customerIssueKey: 'RL-1',
+      expectedStateVersion: created.record.stateVersion,
+    }],
+    ['recordCallbackContact', {
+      customerIssueKey: 'RL-1',
+      contactNote: 'Customer contacted.',
+      expectedStateVersion: created.record.stateVersion,
+    }],
+    ['recordCallbackResolution', {
+      customerIssueKey: 'RL-1',
+      resolutionNote: 'Customer resolved.',
+      expectedStateVersion: created.record.stateVersion,
+    }],
+  ];
+
+  for (const [operation, payload] of requests) {
+    const result = await invoke(operation, payload, 'regular-user');
+    assert.match(result.error, /Project administrator permission is required/);
+  }
+  assert.equal(callbackRecord().state_version, '0');
+});
+
+test('Jira evidence or permission API failures fail closed without callback writes', async () => {
+  seedActiveSqlAttestation();
+  mockState.permissionFailure = true;
+  const permissionFailure = await invoke('createCallback', {
+    customerIssueKey: 'RL-1',
+  });
+  assert.match(permissionFailure.error, /HTTP 503/);
+  assert.equal(mockState.callbacks.size, 0);
+
+  mockState.permissionFailure = false;
+  const created = await invoke('createCallback', { customerIssueKey: 'RL-1' });
+  mockState.searchFailure = true;
+  const evidenceFailure = await invoke('prepareCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    draftContent: 'Must not be prepared without live evidence.',
+    expectedStateVersion: created.record.stateVersion,
+  });
+  assert.match(evidenceFailure.error, /Could not revalidate current release evidence/);
+  assert.equal(callbackRecord().lifecycle_stage, 'Ready');
+  assert.equal(callbackRecord().state_version, '0');
+});
+
+test('editing an approved draft increments its revision and clears the old approval binding', async () => {
+  const created = await createCallback();
+  const draft = await invoke('prepareCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    draftContent: 'Initial draft.',
+    expectedStateVersion: created.record.stateVersion,
+  });
+  const approved = await invoke('approveCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    expectedStateVersion: draft.record.stateVersion,
+  });
+  const edited = await invoke('prepareCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    draftContent: 'Revised draft.',
+    expectedStateVersion: approved.record.stateVersion,
+  });
+
+  assert.equal(edited.record.lifecycleStage, 'Draft prepared');
+  assert.equal(edited.record.draftRevision, 2);
+  assert.equal(edited.record.approvedDraftRevision, null);
+  assert.equal(edited.record.approvedEvidenceFingerprint, null);
+  assert.equal(edited.record.approvedDraftFingerprint, null);
+  assert.equal(edited.record.approvalActor, null);
+  assert.equal(edited.record.approvalAtMs, null);
+
+  const blockedContact = await invoke('recordCallbackContact', {
+    customerIssueKey: 'RL-1',
+    contactNote: 'Must not use the former approval.',
+    expectedStateVersion: edited.record.stateVersion,
+  });
+  assert.match(blockedContact.error, /current stage is Draft prepared/);
+
+  const reapproved = await invoke('approveCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    expectedStateVersion: edited.record.stateVersion,
+  });
+  assert.equal(reapproved.record.approvedDraftRevision, 2);
+});
+
+test('stale release evidence invalidates an Approved callback and recovery requires a new draft', async () => {
+  const created = await createCallback();
+  const draft = await invoke('prepareCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    draftContent: 'Approved draft.',
+    expectedStateVersion: created.record.stateVersion,
+  });
+  const approved = await invoke('approveCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    expectedStateVersion: draft.record.stateVersion,
+  });
+
+  mockState.fixStatusId = 'inprogress';
+  mockState.fixStatusCategory = 'indeterminate';
+  const blocked = await invoke('recordCallbackContact', {
+    customerIssueKey: 'RL-1',
+    contactNote: 'Should not be recorded.',
+    expectedStateVersion: approved.record.stateVersion,
+  });
+  assert.match(blocked.error, /approval was invalidated/i);
+  assert.equal(callbackRecord().lifecycle_stage, 'Ready');
+  assert.equal(callbackRecord().approved_draft_revision, null);
+  assert.equal(callbackRecord().draft_content, null);
+  assert.equal(callbackRecord().draft_revision, 1);
+
+  mockState.fixStatusId = 'done';
+  mockState.fixStatusCategory = 'done';
+  const blockedRestore = await invoke('recordCallbackContact', {
+    customerIssueKey: 'RL-1',
+    contactNote: 'Cannot restore the old approval.',
+    expectedStateVersion: callbackRecord().state_version,
+  });
+  assert.match(blockedRestore.error, /Release evidence changed/);
+
+  const newDraft = await invoke('prepareCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    draftContent: 'Explicitly prepared after evidence recovery.',
+    expectedStateVersion: callbackRecord().state_version,
+  });
+  assert.equal(newDraft.record.draftRevision, 2);
+  assert.equal(newDraft.record.lifecycleStage, 'Draft prepared');
+});
+
+test('duplicate callback requests are idempotent and do not advance state_version twice', async () => {
+  const created = await createCallback();
+  const duplicateCreate = await invoke('createCallback', { customerIssueKey: 'RL-1' });
+  assert.equal(duplicateCreate.duplicate, true);
+  assert.equal(duplicateCreate.record.stateVersion, created.record.stateVersion);
+
+  const payload = {
+    customerIssueKey: 'RL-1',
+    draftContent: 'Same draft.',
+    expectedStateVersion: created.record.stateVersion,
+  };
+  const draft = await invoke('prepareCallbackDraft', payload);
+  const duplicateDraft = await invoke('prepareCallbackDraft', payload);
+  assert.equal(duplicateDraft.duplicate, true);
+  assert.equal(duplicateDraft.record.stateVersion, draft.record.stateVersion);
+
+  const approvalPayload = {
+    customerIssueKey: 'RL-1',
+    expectedStateVersion: draft.record.stateVersion,
+  };
+  const approved = await invoke('approveCallbackDraft', approvalPayload);
+  const duplicateApproval = await invoke('approveCallbackDraft', approvalPayload);
+  assert.equal(duplicateApproval.duplicate, true);
+  assert.equal(duplicateApproval.record.stateVersion, approved.record.stateVersion);
+
+  const contactPayload = {
+    customerIssueKey: 'RL-1',
+    contactNote: 'Contact recorded.',
+    expectedStateVersion: approved.record.stateVersion,
+  };
+  const contacted = await invoke('recordCallbackContact', contactPayload);
+  const duplicateContact = await invoke('recordCallbackContact', contactPayload);
+  assert.equal(duplicateContact.duplicate, true);
+  assert.equal(duplicateContact.record.stateVersion, contacted.record.stateVersion);
+
+  const resolutionPayload = {
+    customerIssueKey: 'RL-1',
+    resolutionNote: 'Resolution confirmation recorded.',
+    expectedStateVersion: contacted.record.stateVersion,
+  };
+  const resolved = await invoke('recordCallbackResolution', resolutionPayload);
+  const duplicateResolution = await invoke('recordCallbackResolution', resolutionPayload);
+  assert.equal(duplicateResolution.duplicate, true);
+  assert.equal(duplicateResolution.record.stateVersion, resolved.record.stateVersion);
+});
+
+test('state_version compare-and-swap permits only one concurrent callback update', async () => {
+  const created = await createCallback();
+  let release;
+  const promise = new Promise((resolve) => {
+    release = resolve;
+  });
+  mockState.callbackSelectBarrier = { remaining: 2, promise, release };
+
+  const results = await Promise.all([
+    invoke('prepareCallbackDraft', {
+      customerIssueKey: 'RL-1',
+      draftContent: 'First concurrent draft.',
+      expectedStateVersion: created.record.stateVersion,
+    }),
+    invoke('prepareCallbackDraft', {
+      customerIssueKey: 'RL-1',
+      draftContent: 'Second concurrent draft.',
+      expectedStateVersion: created.record.stateVersion,
+    }),
+  ]);
+
+  assert.equal(results.filter((result) => result.ok).length, 1);
+  assert.equal(results.filter((result) => result.error).length, 1);
+  assert.equal(callbackRecord().state_version, '1');
+  mockState.callbackSelectBarrier = null;
+});
+
+test('callback SQL failures preserve the previous committed state and recover lost responses', async () => {
+  seedActiveSqlAttestation();
+  mockState.failNextCallbackSql = 'insert-before';
+  const failedCreate = await invoke('createCallback', { customerIssueKey: 'RL-1' });
+  assert.match(failedCreate.error, /callback SQL insert failure/);
+  assert.equal(mockState.callbacks.size, 0);
+
+  const created = await invoke('createCallback', { customerIssueKey: 'RL-1' });
+  mockState.failNextCallbackSql = 'update-before';
+  const failedDraft = await invoke('prepareCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    draftContent: 'Retryable draft.',
+    expectedStateVersion: created.record.stateVersion,
+  });
+  assert.match(failedDraft.error, /callback SQL update failure/);
+  assert.equal(callbackRecord().lifecycle_stage, 'Ready');
+
+  mockState.failNextCallbackSql = 'update-after';
+  const recoveredDraft = await invoke('prepareCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    draftContent: 'Committed despite response loss.',
+    expectedStateVersion: created.record.stateVersion,
+  });
+  assert.equal(recoveredDraft.ok, true);
+  assert.equal(recoveredDraft.record.lifecycleStage, 'Draft prepared');
+});
+
+test('callback audit write failures do not mutate SQL and audit-chain tampering is rejected', async () => {
+  const created = await createCallback();
+  mockState.failNextCallbackAuditWrite = true;
+  const failedDraft = await invoke('prepareCallbackDraft', {
+    customerIssueKey: 'RL-1',
+    draftContent: 'Audit must be written first.',
+    expectedStateVersion: created.record.stateVersion,
+  });
+  assert.match(failedDraft.error, /callback audit write failure/);
+  assert.equal(callbackRecord().lifecycle_stage, 'Ready');
+  assert.equal((await readCallbackAuditHistory('RL', '10001')).length, 1);
+
+  const eventKey = callbackRecord().latest_audit_event_key;
+  const original = mockState.kvs.get(eventKey);
+  mockState.kvs.set(eventKey, { ...original, previousEventKey: 'tampered-event-key' });
+  await assert.rejects(
+    readCallbackAuditHistory('RL', '10001'),
+    /hash|initial event|referenced by SQL/
+  );
 });

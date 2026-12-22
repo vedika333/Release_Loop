@@ -51,12 +51,25 @@ const createCallbackTable = `
   )
 `;
 
+const addCallbackWorkflowColumns = `
+  ALTER TABLE release_loop_callbacks
+    ADD COLUMN draft_content TEXT NULL,
+    ADD COLUMN approved_draft_revision INT NULL,
+    ADD COLUMN approved_evidence_fingerprint CHAR(64) NULL,
+    ADD COLUMN approved_draft_fingerprint CHAR(64) NULL,
+    ADD COLUMN approval_actor VARCHAR(255) NULL,
+    ADD COLUMN approval_at_ms BIGINT NULL
+`;
+
 const evidenceMigrations = migrationRunner.enqueue(
   'v1-create-release-loop-evidence-state',
   createEvidenceStateTable
 ).enqueue(
   'v2-create-release-loop-callbacks',
   createCallbackTable
+).enqueue(
+  'v3-add-callback-workflow-fields',
+  addCallbackWorkflowColumns
 );
 
 export async function enqueueEvidenceSchemaMigration() {
