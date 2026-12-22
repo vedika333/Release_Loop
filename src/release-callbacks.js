@@ -10,6 +10,10 @@ import {
   filterCustomerIssues,
   getLinkedIssues,
 } from './release-verdict.mjs';
+import {
+  assessCallbackEligibility,
+  prioritizeCallbackIssues,
+} from './callback-eligibility.mjs';
 
 const resolver = new Resolver();
 registerIssueEvidenceResolver(resolver);
@@ -715,8 +719,16 @@ async function searchProjectIssues(projectKey) {
 
   do {
     const body = {
-      jql: `project = ${projectKey} ORDER BY key ASC`,
-      fields: ['summary', 'status', 'issuetype', 'issuelinks'],
+      jql: `project = ${projectKey} ORDER BY priority ASC, created ASC, key ASC`,
+      fields: [
+        'project',
+        'summary',
+        'status',
+        'issuetype',
+        'issuelinks',
+        'priority',
+        'created',
+      ],
       maxResults: SEARCH_PAGE_SIZE,
     };
     if (nextPageToken) body.nextPageToken = nextPageToken;
@@ -1387,8 +1399,11 @@ export async function getCallbackDataForProject(
       getLinkedIssueDetails
     );
     const detailByKey = new Map(linkedDetails.map((issue) => [issue.key, issue]));
+    const jiraSearchOrderByKey = new Map(
+      issues.map((issue, index) => [issue.key, index])
+    );
 
-    const customerIssues = await mapInBatches(displayedCustomerIssueRecords, DETAIL_BATCH_SIZE, async (issue) => {
+    const assessedCustomerIssues = await mapInBatches(customerIssueRecords, DETAIL_BATCH_SIZE, async (issue) => {
       const linkedIssues = getLinkedIssues(issue).map((linked) => ({
         ...detailByKey.get(linked.key),
         linkType: linked.linkType,
@@ -1494,19 +1509,48 @@ export async function getCallbackDataForProject(
         requireCompletionAttestation: true,
       });
       const confirmedFixKeys = finalConfirmedFixes.map((fix) => fix.key);
+      const jiraProjectKey = issue.fields?.project?.key;
+      const customerRelationship = (
+        issue.id === undefined ||
+        issue.id === null ||
+        !isNonEmptyString(String(issue.id))
+      ) ||
+        !isNonEmptyString(issue.key) ||
+        !isNonEmptyString(jiraProjectKey)
+        ? 'unverified'
+        : jiraProjectKey !== projectKey ||
+          !issue.key.startsWith(`${projectKey}-`)
+          ? 'invalid'
+          : 'verified';
+      const callbackEligibility = assessCallbackEligibility({
+        verdict,
+        customerRelationship,
+      });
 
       return {
+        id: issue.id === undefined || issue.id === null ? null : String(issue.id),
         key: issue.key,
         summary: issue.fields?.summary || 'Summary unavailable',
         status: issue.fields?.status?.name || 'Unknown',
         issueType: issue.fields?.issuetype?.name || 'Unknown',
+        priority: issue.fields?.priority?.name || null,
+        createdAt: issue.fields?.created || null,
+        jiraSearchOrder: jiraSearchOrderByKey.get(issue.key),
         fixes,
         confirmedFixKeys,
         verdict: verdict.verdict,
         reason: verdict.reason,
         releasedVersions: verdict.releasedVersions || [],
+        callbackEligibility,
       };
     });
+    const callbackQueue = prioritizeCallbackIssues(assessedCustomerIssues);
+    const assessedCustomerIssueByKey = new Map(
+      assessedCustomerIssues.map((issue) => [issue.key, issue])
+    );
+    const customerIssues = displayedCustomerIssueRecords
+      .map((issue) => assessedCustomerIssueByKey.get(issue.key))
+      .filter(Boolean);
 
     const designatedCustomerIssueIdSet = new Set(designatedCustomerIssueIds);
     const projectIssues = issues.map((issue) => {
@@ -1537,6 +1581,7 @@ export async function getCallbackDataForProject(
       classificationRequired: designatedCustomerIssueIds.length === 0,
       designatedCustomerIssueCount: designatedCustomerIssueIds.length,
       completionAttestationPermission,
+      callbackQueue,
       releasedVersions: (Array.isArray(versions) ? versions : [])
         .filter((version) => version.released === true)
         .map((version) => ({

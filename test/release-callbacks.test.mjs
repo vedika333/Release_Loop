@@ -6,6 +6,7 @@ const mockState = {
   sql: new Map(),
   permission: true,
   permissionFailure: false,
+  searchFailure: false,
   customerLinks: true,
   linkDirection: 'inward',
   embeddedLinkedStatusName: null,
@@ -237,6 +238,8 @@ const customerIssue = () => ({
   fields: {
     project: { key: 'RL' },
     summary: 'Customer issue',
+    created: '2026-01-01T00:00:00.000Z',
+    priority: { id: '3', name: 'Medium' },
     status: { name: 'Open' },
     issuetype: { id: '100', name: 'Customer Bug' },
     issuelinks: mockState.customerLinks
@@ -276,6 +279,9 @@ const api = {
           });
         }
         if (path.startsWith('/rest/api/3/search/jql')) {
+          if (mockState.searchFailure) {
+            return response('issue search unavailable', 503);
+          }
           return response({
             issues: [{
               ...customerIssue(),
@@ -694,6 +700,7 @@ afterEach(() => {
   mockState.sql.clear();
   mockState.permission = true;
   mockState.permissionFailure = false;
+  mockState.searchFailure = false;
   mockState.customerLinks = true;
   mockState.linkDirection = 'inward';
   mockState.embeddedLinkedStatusName = null;
@@ -934,6 +941,9 @@ test('getCallbackData only counts a current active SQL attestation and permits n
   const result = await invoke('getCallbackData', {});
 
   assert.equal(result.customerIssues[0].verdict, 'Fix Released');
+  assert.equal(result.customerIssues[0].callbackEligibility.readinessState, 'eligible');
+  assert.equal(result.callbackQueue[0].key, 'RL-1');
+  assert.equal(result.callbackQueue[0].priorityRank, 1);
   assert.match(result.customerIssues[0].reason, /active Release Loop completion attestation/);
   assert.doesNotMatch(result.customerIssues[0].reason, /successful resolution/i);
   assert.match(result.customerIssues[0].reason, /does not assert that Jira Resolution is set/);
@@ -953,6 +963,16 @@ test('getCallbackData only counts a current active SQL attestation and permits n
     canManage: true,
     status: 'allowed',
   });
+});
+
+test('Jira search API failures return an error and never a callback-ready queue', async () => {
+  seedActiveSqlAttestation();
+  mockState.searchFailure = true;
+
+  const result = await invoke('getCallbackData', {});
+
+  assert.match(result.error, /HTTP 503/);
+  assert.equal(result.callbackQueue, undefined);
 });
 
 test('project evidence loader filters to one customer issue and can skip UI-only permission lookup', async () => {
@@ -1026,6 +1046,10 @@ test('getCallbackData requires re-attestation after Jira status or Fix Version c
   mockState.fixStatusCategory = 'indeterminate';
   const changedStatus = await invoke('getCallbackData', {});
   assert.equal(changedStatus.customerIssues[0].verdict, 'Unverified');
+  assert.equal(
+    changedStatus.customerIssues[0].callbackEligibility.readinessState,
+    'unverified'
+  );
   assert.equal(changedStatus.customerIssues[0].fixes[0].completionAttestationStatus, 'stale');
 
   mockState.sql.clear();
@@ -1036,6 +1060,10 @@ test('getCallbackData requires re-attestation after Jira status or Fix Version c
   mockState.fixVersions = [{ id: '201', name: '2.0.0', released: true }];
   const changedVersion = await invoke('getCallbackData', {});
   assert.equal(changedVersion.customerIssues[0].verdict, 'Unverified');
+  assert.equal(
+    changedVersion.customerIssues[0].callbackEligibility.readinessState,
+    'unverified'
+  );
   assert.equal(changedVersion.customerIssues[0].fixes[0].completionAttestationStatus, 'stale');
 });
 

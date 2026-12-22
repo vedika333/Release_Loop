@@ -22,9 +22,41 @@ const createEvidenceStateTable = `
   )
 `;
 
+const createCallbackTable = `
+  CREATE TABLE IF NOT EXISTS release_loop_callbacks (
+    project_key VARCHAR(255) NOT NULL,
+    customer_issue_id VARCHAR(255) NOT NULL,
+    lifecycle_stage VARCHAR(32) NOT NULL,
+    readiness_state VARCHAR(16) NOT NULL,
+    readiness_reason TEXT NOT NULL,
+    evidence_fingerprint CHAR(64) NOT NULL,
+    verdict VARCHAR(32) NOT NULL,
+    draft_revision INT NOT NULL DEFAULT 0,
+    priority_rank INT NOT NULL,
+    priority_reason TEXT NOT NULL,
+    created_actor VARCHAR(255) NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_actor VARCHAR(255) NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    state_version BIGINT NOT NULL DEFAULT 0,
+    latest_audit_event_key VARCHAR(768) NOT NULL,
+    PRIMARY KEY (project_key, customer_issue_id),
+    KEY idx_release_loop_callbacks_queue (
+      project_key,
+      readiness_state,
+      priority_rank,
+      created_at_ms,
+      customer_issue_id
+    )
+  )
+`;
+
 const evidenceMigrations = migrationRunner.enqueue(
   'v1-create-release-loop-evidence-state',
   createEvidenceStateTable
+).enqueue(
+  'v2-create-release-loop-callbacks',
+  createCallbackTable
 );
 
 export async function enqueueEvidenceSchemaMigration() {
