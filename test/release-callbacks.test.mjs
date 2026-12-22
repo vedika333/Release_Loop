@@ -160,6 +160,11 @@ async function executeSql(query, params) {
 
   if (query.trimStart().startsWith('SELECT') &&
       query.includes('FROM release_loop_callbacks')) {
+    if (mockState.failNextCallbackSql && typeof mockState.failNextCallbackSql === 'object') {
+      const sqlError = mockState.failNextCallbackSql;
+      mockState.failNextCallbackSql = null;
+      throw sqlError;
+    }
     const row = mockState.callbacks.get(callbackKey(params[0], params[1]));
     const barrier = mockState.callbackSelectBarrier;
     if (barrier?.remaining > 0) {
@@ -1605,4 +1610,35 @@ test('callback audit write failures do not mutate SQL and audit-chain tampering 
     readCallbackAuditHistory('RL', '10001'),
     /hash|initial event|referenced by SQL/
   );
+});
+
+test('getCallbackWorkflowRecord logs sanitized SQL diagnostics and preserves existing evidence on missing table error', async (t) => {
+  seedActiveSqlAttestation();
+  const evidenceBefore = copy([...mockState.sql.entries()]);
+  const sqlError = Object.assign(new Error('Unknown SQL execution error'), {
+    name: 'ForgeSQLError',
+    code: 'SQL_EXECUTION_ERROR',
+    responseDetails: { status: 400, statusText: 'Bad Request', traceId: 'trace-rl-404' },
+    context: { debug: "Table 'app_db.release_loop_callbacks' doesn't exist" },
+  });
+  mockState.failNextCallbackSql = sqlError;
+  const errorLog = t.mock.method(console, 'error', () => {});
+
+  const result = await invoke('getCallbackWorkflowRecord', { customerIssueId: '10001' });
+
+  assert.equal(result.error, 'Unknown SQL execution error');
+  assert.deepEqual([...mockState.sql.entries()], evidenceBefore);
+  assert.equal(errorLog.mock.calls.length, 1);
+  const [, projectKey, message, diagnostics] = errorLog.mock.calls[0].arguments;
+  assert.equal(projectKey, 'RL');
+  assert.equal(message, 'Unknown SQL execution error');
+  assert.deepEqual(diagnostics, {
+    operation: 'readCallbackRecord',
+    table: 'release_loop_callbacks',
+    message: 'Unknown SQL execution error',
+    code: 'SQL_EXECUTION_ERROR',
+    status: 400,
+    traceId: 'trace-rl-404',
+    debug: "Table '[redacted]' doesn't exist",
+  });
 });

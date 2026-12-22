@@ -52,18 +52,6 @@ modules:
           required: true
           description: Customer issue key, for example ABC-123.
 
-    - key: graph-echo
-      name: Test Teamwork Graph
-      function: graph-echo-function
-      actionVerb: GET
-      description: Tests Jira issue access for the supplied issue key.
-      inputs:
-        issueKey:
-          title: Jira issue key
-          type: string
-          required: true
-          description: Jira issue key to inspect.
-
     - key: rovo-skill-logger
       name: Log a message
       function: resolver-2
@@ -115,6 +103,11 @@ modules:
         - avi:forge:installed:app
         - avi:forge:upgraded:app
 
+  scheduledTrigger:
+    - key: release-loop-sql-migration-schedule
+      function: rl-sql-enqueue
+      interval: hour
+
   function:
     - key: resolver
       handler: rovo-agent.messageLogger
@@ -128,9 +121,6 @@ modules:
 
     - key: resolver-2
       handler: rovo-skill.messageLogger
-
-    - key: graph-echo-function
-      handler: rovo-agent.graphEcho
 
     - key: check-releasefn
       handler: rovo-agent.checkReleaseEvidence

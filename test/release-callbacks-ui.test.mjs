@@ -7,12 +7,32 @@ import {
 } from '../src/frontend/release-callbacks/completion-attestation-ui.mjs';
 import {
   assertCallbackMutationSucceeded,
+  filterAndSortCallbackQueueRows,
+  formatCallbackActor,
   getCallbackActionAvailability,
   getCallbackEvidenceWarning,
+  getCallbackQueueMetrics,
   getCallbackQueueRows,
+  getCallbackStatusPresentation,
+  getLifecycleConsistencyWarning,
+  getRowOutstandingVerification,
   hasUnsavedCallbackDraft,
   isCallbackEvidenceWarning,
 } from '../src/frontend/release-callbacks/callback-queue-ui.mjs';
+import {
+  ISSUE_PANEL_HIERARCHY_FALLBACK_QUERIES,
+  ISSUE_PANEL_HIERARCHY_QUERY,
+  buildCustomerDraftSuggestion,
+  buildJiraIssueAri,
+  extractCloudIdFromContext,
+  findCurrentIssueRecord,
+  getAttestationPresentation,
+  getOutstandingVerificationItems,
+  getVerdictPresentation,
+  isRecoverableTeamworkGraphError,
+  normalizeTeamworkGraphHierarchyResponse,
+  partitionProjectOverviewIssues,
+} from '../src/frontend/release-callbacks/issue-panel-ui.mjs';
 
 const controls = (overrides = {}) => getCompletionControlState({
   confirmed: true,
@@ -295,4 +315,336 @@ test('project page routes to the callback queue and uses existing workflow resol
   assert.match(queue, /Project administrator permission could not be verified/);
   assert.match(queue, /Drafts are\s+for review only and are never sent by this app/);
   assert.match(queue, /Audit history/);
+});
+
+test('issue panel helpers map verdicts, attestations, Teamwork Graph context, and outstanding verification', () => {
+  assert.deepEqual(getVerdictPresentation('Fix Released'), {
+    label: 'Released',
+    appearance: 'success',
+    sectionAppearance: 'success',
+  });
+  assert.equal(getVerdictPresentation('Partial').appearance, 'moved');
+  assert.equal(getVerdictPresentation('Not Released').appearance, 'removed');
+  assert.equal(getVerdictPresentation('Unverified').appearance, 'moved');
+
+  assert.equal(getAttestationPresentation('active').appearance, 'success');
+  assert.equal(getAttestationPresentation('stale').appearance, 'moved');
+  assert.equal(getAttestationPresentation('revoked').appearance, 'removed');
+
+  const cloudId = extractCloudIdFromContext({
+    installContext: 'ari:cloud:jira::site/c398f8d3-984e-446e-b479-84467810d395',
+  });
+  assert.equal(cloudId, 'c398f8d3-984e-446e-b479-84467810d395');
+  const customerAri = buildJiraIssueAri(cloudId, '10001');
+  assert.equal(customerAri, 'ari:cloud:jira:c398f8d3-984e-446e-b479-84467810d395:issue/10001');
+  assert.match(ISSUE_PANEL_HIERARCHY_QUERY, /releaseLoop_getJiraWorkItemHierarchy/);
+
+  const graphOk = normalizeTeamworkGraphHierarchyResponse({
+    data: {
+      jiraWorkItemHierarchy: {
+        edges: [
+          { node: { id: customerAri, key: 'RL-1', summary: 'Self', status: 'Open' } },
+          {
+            node: {
+              id: 'ari:cloud:jira:c398f8d3-984e-446e-b479-84467810d395:issue/10002',
+              key: 'RL-2',
+              summary: 'Linked fix',
+              status: 'Done',
+            },
+          },
+        ],
+      },
+    },
+  }, customerAri);
+  assert.equal(graphOk.available, true);
+  assert.deepEqual(graphOk.linkedWorkItems.map((item) => item.key), ['RL-2']);
+
+  const graphErr = normalizeTeamworkGraphHierarchyResponse({
+    errors: [{ message: 'Permission denied' }],
+  }, customerAri);
+  assert.equal(graphErr.available, false);
+  assert.match(graphErr.unavailableReason, /Permission denied/);
+
+  const current = findCurrentIssueRecord({
+    customerIssues: [{
+      id: '10001',
+      key: 'RL-1',
+      verdict: 'Fix Released',
+      fixes: [{
+        key: 'RL-2',
+        confirmed: true,
+        completionAttestationStatus: 'missing',
+        fixVersions: [{ name: '1.0.0', released: false }],
+      }],
+    }],
+  }, 'rl-1');
+  assert.equal(current.isCustomerIssue, true);
+
+  const outstanding = getOutstandingVerificationItems({
+    issueKey: 'RL-1',
+    customerIssue: current.customerIssue,
+    workflow: null,
+    advisoryContext: graphErr,
+  });
+  assert.ok(outstanding.some((item) => /completion attestation is missing/i.test(item)));
+  assert.ok(outstanding.some((item) => /no Jira Fix Version is marked Released/i.test(item)));
+  assert.ok(outstanding.some((item) => /Production deployment/i.test(item)));
+
+  const draft = buildCustomerDraftSuggestion({
+    verdict: 'Fix Released',
+    customerIssue: { key: 'RL-1', summary: 'Live call issue' },
+    releasedVersions: ['1.0.0'],
+    confirmedFixes: [],
+  });
+  assert.match(draft, /does not confirm production deployment/i);
+});
+
+test('issue panel hierarchy query selects status { name } and handles OperationNotSupported, RL-2, and overview filtering', () => {
+  assert.match(ISSUE_PANEL_HIERARCHY_QUERY, /status\s*\{\s*name\s*\}/);
+  assert.equal(ISSUE_PANEL_HIERARCHY_FALLBACK_QUERIES.length, 3);
+  assert.equal(
+    isRecoverableTeamworkGraphError({
+      errors: [{
+        message: 'An operation is not implemented: In evaluation not implemented yet',
+        extensions: { code: 'OperationNotSupported' },
+      }],
+    }),
+    true
+  );
+
+  const rl2Items = getOutstandingVerificationItems({
+    issueKey: 'RL-2',
+    customerIssue: null,
+    projectIssue: { key: 'RL-2', designation: 'engineering-fix' },
+  });
+  assert.equal(rl2Items.length, 1);
+  assert.match(rl2Items[0], /human-confirmed engineering fix/i);
+
+  const partitioned = partitionProjectOverviewIssues({
+    customerIssues: [
+      { key: 'RL-1', verdict: 'Fix Released', callbackEligibility: { readinessState: 'eligible' } },
+      { key: 'RL-9', verdict: 'Fix Released', callbackEligibility: { readinessState: 'unverified' } },
+      { key: 'RL-3', verdict: 'Partial', callbackEligibility: { readinessState: 'ineligible' } },
+    ],
+  });
+  assert.deepEqual(partitioned.readyIssues.map((item) => item.key), ['RL-1']);
+  assert.deepEqual(partitioned.notReadyIssues.map((item) => item.key), ['RL-9', 'RL-3']);
+});
+
+test('project callback queue computes mutually exclusive metrics, filters, search, and sorting dynamically', () => {
+  const sampleRows = [
+    {
+      key: 'SUP-10',
+      summary: 'Login outage in EU',
+      verdict: 'Fix Released',
+      callbackEligibility: { readinessState: 'eligible' },
+      workflow: null,
+      auditHistory: [],
+      fixes: [{ key: 'ENG-1', confirmed: true, completionAttestationStatus: 'active', fixVersions: [{ released: true }] }],
+    },
+    {
+      key: 'SUP-11',
+      summary: 'Export timeout on large CSV',
+      verdict: 'Fix Released',
+      callbackEligibility: { readinessState: 'eligible' },
+      workflow: { lifecycleStage: 'Draft prepared', updatedAtMs: 2000 },
+      auditHistory: [{ recordedAtMs: 2500 }],
+      fixes: [{ key: 'ENG-2', confirmed: true, completionAttestationStatus: 'active', fixVersions: [{ released: true }] }],
+    },
+    {
+      key: 'SUP-12',
+      summary: 'Webhook retry delay',
+      verdict: 'Fix Released',
+      callbackEligibility: { readinessState: 'eligible' },
+      workflow: { lifecycleStage: 'Contacted', updatedAtMs: 3000 },
+      auditHistory: [{ recordedAtMs: 3500 }],
+      fixes: [{ key: 'ENG-3', confirmed: true, completionAttestationStatus: 'active', fixVersions: [{ released: true }] }],
+    },
+    {
+      key: 'SUP-13',
+      summary: 'Billing invoice rounding',
+      verdict: 'Fix Released',
+      callbackEligibility: { readinessState: 'eligible' },
+      workflow: { lifecycleStage: 'Customer resolved', updatedAtMs: 4000 },
+      auditHistory: [{ recordedAtMs: 4500 }],
+      fixes: [{ key: 'ENG-4', confirmed: true, completionAttestationStatus: 'active', fixVersions: [{ released: true }] }],
+    },
+    {
+      key: 'SUP-14',
+      summary: 'Audit log missing filter',
+      verdict: 'Partial',
+      callbackEligibility: { readinessState: 'ineligible' },
+      workflow: null,
+      auditHistory: [],
+      fixes: [{ key: 'ENG-5', confirmed: true, completionAttestationStatus: 'missing', fixVersions: [{ released: false }] }],
+    },
+  ];
+
+  const metrics = getCallbackQueueMetrics(sampleRows);
+  assert.deepEqual(metrics, {
+    total: 5,
+    readyForFollowUp: 1,
+    awaitingApproval: 1,
+    awaitingCustomerConfirmation: 1,
+    completed: 1,
+    needsAttention: 1,
+  });
+
+  assert.equal(getCallbackStatusPresentation(sampleRows[0]).label, 'Ready for follow-up');
+  assert.equal(getCallbackStatusPresentation(sampleRows[1]).label, 'Awaiting approval');
+  assert.equal(getCallbackStatusPresentation(sampleRows[2]).label, 'Awaiting customer response');
+  assert.equal(getCallbackStatusPresentation(sampleRows[3]).label, 'Completed');
+  assert.equal(getCallbackStatusPresentation(sampleRows[4]).label, 'Evidence incomplete');
+
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(sampleRows, { filter: 'awaiting-approval' }).map((r) => r.key),
+    ['SUP-11']
+  );
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(sampleRows, { filter: 'awaiting-customer' }).map((r) => r.key),
+    ['SUP-12']
+  );
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(sampleRows, { filter: 'completed' }).map((r) => r.key),
+    ['SUP-13']
+  );
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(sampleRows, { filter: 'needs-attention' }).map((r) => r.key),
+    ['SUP-14']
+  );
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(sampleRows, { search: 'csv' }).map((r) => r.key),
+    ['SUP-11']
+  );
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(sampleRows, { sortBy: 'recent' }).map((r) => r.key),
+    ['SUP-13', 'SUP-12', 'SUP-11', 'SUP-10', 'SUP-14']
+  );
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows([], { filter: 'all' }),
+    []
+  );
+  assert.equal(formatCallbackActor('557058:1234abcd-5678'), 'Project administrator');
+  assert.equal(formatCallbackActor('Vedika Gupta'), 'Vedika Gupta');
+  assert.ok(
+    getRowOutstandingVerification(sampleRows[4]).some((item) => /completion attestation is missing/i.test(item))
+  );
+});
+
+test('flags simulated or unconfirmed lifecycle notes without altering audit history and includes terminology guide', () => {
+  const simulatedResolvedRow = {
+    key: 'SUP-99',
+    workflow: { lifecycleStage: 'Customer resolved' },
+    auditHistory: [
+      {
+        eventType: 'CUSTOMER_CONTACT_RECORDED',
+        details: { contactNote: 'Simulated demo data, not an actual customer interaction.' },
+      },
+      {
+        eventType: 'CUSTOMER_RESOLVED',
+        details: { resolutionNote: 'Await customer confirmation before marking the issue resolved.' },
+      },
+    ],
+  };
+
+  const warning = getLifecycleConsistencyWarning(simulatedResolvedRow);
+  assert.match(warning, /simulated or unconfirmed notes/i);
+  const status = getCallbackStatusPresentation(simulatedResolvedRow);
+  assert.equal(status.appearance, 'moved');
+  assert.equal(status.label, 'Customer resolved (unverified note)');
+
+  const queueSource = readFileSync(
+    new URL('../src/frontend/release-callbacks/callback-queue.jsx', import.meta.url),
+    'utf8'
+  );
+  assert.match(queueSource, /Understanding Release Loop/);
+  assert.match(queueSource, /Done does not mean Released\./);
+  assert.match(queueSource, /Released does not mean Production Deployed\./);
+  assert.match(queueSource, /Approved does not mean Sent\./);
+  assert.match(queueSource, /Draft Prepared does not mean Customer Contacted\./);
+  assert.match(queueSource, /Contact Recorded does not mean Customer Confirmed\./);
+  assert.match(queueSource, /Customer Resolved requires genuine resolution evidence\./);
+  assert.match(queueSource, /Generate draft/);
+
+  const headerIdx = queueSource.indexOf('1. Page Header');
+  const metricsIdx = queueSource.indexOf('2. Summary Metrics');
+  const toolbarIdx = queueSource.indexOf('3. Search, Filters & Sorting Toolbar');
+  const expandedIdx = queueSource.indexOf('5. Expanded Issue Details');
+  const guideIdx = queueSource.indexOf('7. Understanding Release Loop Guide');
+  assert.ok(headerIdx > 0 && metricsIdx > headerIdx && toolbarIdx > metricsIdx && expandedIdx > toolbarIdx && guideIdx > expandedIdx);
+});
+
+test('priority, readiness, and recent activity sorting handle missing values, filters, search, and immutability', () => {
+  const dataset = [
+    {
+      key: 'ACME-30',
+      summary: 'Low priority eligible issue',
+      priority: 'Low',
+      verdict: 'Fix Released',
+      callbackEligibility: { readinessState: 'eligible' },
+      workflow: { lifecycleStage: 'Ready', updatedAtMs: 1000 },
+      auditHistory: [{ recordedAtMs: 1500 }],
+    },
+    {
+      key: 'ACME-10',
+      summary: 'Highest priority partial issue',
+      priority: 'Highest',
+      verdict: 'Partial',
+      callbackEligibility: { readinessState: 'ineligible' },
+      workflow: null,
+      auditHistory: [],
+    },
+    {
+      key: 'ACME-20',
+      summary: 'Missing priority unverified issue',
+      priority: null,
+      verdict: 'Unverified',
+      callbackEligibility: { readinessState: 'unverified' },
+      workflow: null,
+      auditHistory: [{ recordedAtMs: 'not-a-timestamp' }],
+    },
+    {
+      key: 'ACME-40',
+      summary: 'Medium priority eligible awaiting approval',
+      priority: 'Medium',
+      verdict: 'Fix Released',
+      callbackEligibility: { readinessState: 'eligible' },
+      workflow: { lifecycleStage: 'Draft prepared', updatedAtMs: 5000 },
+      auditHistory: [{ recordedAtMs: 6000 }],
+    },
+  ];
+  const snapshot = structuredClone(dataset);
+
+  // Priority sorting places Highest -> Medium -> Low -> Missing regardless of eligibility
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(dataset, { sortBy: 'priority' }).map((r) => r.key),
+    ['ACME-10', 'ACME-40', 'ACME-30', 'ACME-20']
+  );
+
+  // Readiness sorting orders eligible -> ineligible/Partial -> unverified/Unverified
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(dataset, { sortBy: 'readiness' }).map((r) => r.key),
+    ['ACME-40', 'ACME-30', 'ACME-10', 'ACME-20']
+  );
+
+  // Recent activity sorting puts newest timestamp first and missing/invalid timestamps last
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(dataset, { sortBy: 'recent' }).map((r) => r.key),
+    ['ACME-40', 'ACME-30', 'ACME-10', 'ACME-20']
+  );
+
+  // Search + sorting combined
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(dataset, { search: 'eligible', sortBy: 'priority' }).map((r) => r.key),
+    ['ACME-40', 'ACME-30']
+  );
+
+  // Filter + sorting combined
+  assert.deepEqual(
+    filterAndSortCallbackQueueRows(dataset, { filter: 'needs-attention', sortBy: 'priority' }).map((r) => r.key),
+    ['ACME-10', 'ACME-20']
+  );
+
+  // Original dataset is never mutated
+  assert.deepEqual(dataset, snapshot);
 });

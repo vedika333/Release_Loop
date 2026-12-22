@@ -2,59 +2,10 @@
 import api, { route } from '@forge/api';
 import { calculateVerdict } from './release-verdict.mjs';
 import { getCallbackDataForProject } from './release-callbacks.js';
+import { fetchAdvisoryTeamworkGraphContext } from './teamwork-graph.js';
 
 export function messageLogger(payload) {
   console.log(`Logging message: ${payload.message}`);
-}
-
-// Existing diagnostic: keep this until the new action is tested.
-export async function graphEcho(payload) {
-  const issueKey = typeof payload?.issueKey === 'string'
-    ? payload.issueKey.trim().toUpperCase()
-    : '';
-  if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey)) {
-    return { success: false, error: 'Enter a valid Jira issue key.' };
-  }
-
-  try {
-    const response = await api.asUser().requestJira(
-      route`/rest/api/3/issue/${issueKey}?fields=summary,status,issuetype,assignee,reporter,description,created,duedate,resolutiondate,fixVersions`,
-      {
-        headers: { Accept: 'application/json' },
-      }
-    );
-
-    if (!response.ok) {
-      return {
-        success: false,
-        status: response.status,
-        error: await response.text(),
-      };
-    }
-
-    const issue = await response.json();
-
-    return {
-      success: true,
-      key: issue.key,
-      summary: issue.fields.summary,
-      status: issue.fields.status?.name,
-      issueType: issue.fields.issuetype?.name,
-      assignee: issue.fields.assignee?.displayName ?? null,
-      reporter: issue.fields.reporter?.displayName ?? null,
-      created: issue.fields.created,
-      dueDate: issue.fields.duedate,
-      resolutionDate: issue.fields.resolutiondate,
-      fixVersions: issue.fields.fixVersions?.map(version => ({
-        name: version.name,
-        released: version.released,
-        releaseDate: version.releaseDate,
-      })),
-    };
-  } catch (error) {
-    console.error('Jira REST API error:', error);
-    return { success: false, error: error.message };
-  }
 }
 
 const normalizeVerdict = (verdict) => (
@@ -103,7 +54,7 @@ export function createCustomerDraft({
   }
 }
 
-export async function checkReleaseEvidence(payload) {
+export async function checkReleaseEvidence(payload, context) {
   const issueKey = typeof payload?.issueKey === 'string'
     ? payload.issueKey.trim().toUpperCase()
     : '';
@@ -186,6 +137,13 @@ export async function checkReleaseEvidence(payload) {
       releasedVersions,
       confirmedFixes,
     });
+    const advisoryContext = await fetchAdvisoryTeamworkGraphContext({
+      context,
+      customerIssueId: evidence?.id || issue.id,
+      confirmedFixIds: (evidence?.fixes || [])
+        .filter((fix) => fix.confirmed)
+        .map((fix) => fix.id),
+    });
 
     return {
       success: true,
@@ -202,6 +160,7 @@ export async function checkReleaseEvidence(payload) {
       confirmedFixes,
       releasedVersions,
       customerResponseDraft: draft,
+      advisoryContext,
       humanApprovalRequired: true,
       messageSent: false,
       approvalNotice: 'Draft only. A human must approve it and verify production deployment before sending or describing the issue as resolved.',

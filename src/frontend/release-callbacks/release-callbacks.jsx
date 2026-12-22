@@ -2,8 +2,11 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ForgeReconciler, {
   Box,
   Button,
+  ButtonGroup,
   Heading,
+  Inline,
   Label,
+  Lozenge,
   SectionMessage,
   Spinner,
   Stack,
@@ -11,11 +14,31 @@ import ForgeReconciler, {
   Textfield,
   Text,
 } from '@forge/react';
-import { invoke, view } from '@forge/bridge';
+import { invoke, requestTeamworkGraph, view } from '@forge/bridge';
 import {
   assertCompletionMutationSucceeded,
   getCompletionControlState,
 } from './completion-attestation-ui.mjs';
+import {
+  assertCallbackMutationSucceeded,
+  getCallbackActionAvailability,
+  getCallbackEvidenceWarning,
+  hasUnsavedCallbackDraft,
+  isCallbackEvidenceWarning,
+} from './callback-queue-ui.mjs';
+import {
+  ISSUE_PANEL_HIERARCHY_FALLBACK_QUERIES,
+  buildCustomerDraftSuggestion,
+  buildJiraIssueAri,
+  extractCloudIdFromContext,
+  findCurrentIssueRecord,
+  getAttestationPresentation,
+  getOutstandingVerificationItems,
+  getVerdictPresentation,
+  isRecoverableTeamworkGraphError,
+  normalizeTeamworkGraphHierarchyResponse,
+  partitionProjectOverviewIssues,
+} from './issue-panel-ui.mjs';
 import CallbackQueue from './callback-queue.jsx';
 
 const getErrorMessage = (error) =>
@@ -45,6 +68,9 @@ const getCompletionStatusLabel = (status) => {
   return labels[status] || 'Unable to verify';
 };
 
+const WORKFLOW_RECORD_MISSING =
+  'No callback record exists for this customer issue.';
+
 const IssuePanelApp = () => {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -61,11 +87,26 @@ const IssuePanelApp = () => {
   const [issueEvidence, setIssueEvidence] = useState(null);
   const [issueEvidenceError, setIssueEvidenceError] = useState('');
   const [issueEvidenceLoading, setIssueEvidenceLoading] = useState(false);
+  const [advisoryContext, setAdvisoryContext] = useState(null);
+  const [advisoryLoading, setAdvisoryLoading] = useState(false);
+  const [workflowLookup, setWorkflowLookup] = useState({ loaded: false, record: null, auditHistory: [], error: '' });
+  const [draftInput, setDraftInput] = useState('');
+  const [contactNote, setContactNote] = useState('');
+  const [resolutionNote, setResolutionNote] = useState('');
+  const [callbackError, setCallbackError] = useState('');
+  const [callbackSuccess, setCallbackSuccess] = useState('');
+  const [callbackBusy, setCallbackBusy] = useState(false);
+  const [showOtherIssues, setShowOtherIssues] = useState(false);
+  const [projectOverviewData, setProjectOverviewData] = useState(null);
+  const [projectOverviewLoading, setProjectOverviewLoading] = useState(false);
+  const [projectOverviewError, setProjectOverviewError] = useState('');
   const [classificationUpdating, setClassificationUpdating] = useState('');
   const [updating, setUpdating] = useState('');
   const [completionUpdating, setCompletionUpdating] = useState({});
   const completionInFlight = useRef(new Set());
   const issueContextKey = useRef('');
+  const issueContextId = useRef('');
+  const cloudIdRef = useRef('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -84,6 +125,112 @@ const IssuePanelApp = () => {
       return false;
     } finally {
       setLoading(false);
+    }
+  }, []);
+
+  const loadAdvisoryContext = useCallback(async (cloudId, issueId) => {
+    const customerAri = buildJiraIssueAri(cloudId, issueId);
+    if (!customerAri) {
+      setAdvisoryContext({
+        available: false,
+        linkedWorkItems: [],
+        unavailableReason: 'Jira site cloud ID or issue ID was not available.',
+      });
+      return;
+    }
+    setAdvisoryLoading(true);
+    try {
+      let lastResult = null;
+      for (let index = 0; index < ISSUE_PANEL_HIERARCHY_FALLBACK_QUERIES.length; index += 1) {
+        const result = await withTimeout(
+          requestTeamworkGraph(ISSUE_PANEL_HIERARCHY_FALLBACK_QUERIES[index], {
+            id: customerAri,
+            first: 15,
+          }),
+          INVOCATION_TIMEOUT_MS,
+          'Timed out while loading Teamwork Graph context.'
+        );
+        lastResult = result;
+        if (
+          index < ISSUE_PANEL_HIERARCHY_FALLBACK_QUERIES.length - 1
+          && isRecoverableTeamworkGraphError(result)
+        ) {
+          continue;
+        }
+        break;
+      }
+      setAdvisoryContext(normalizeTeamworkGraphHierarchyResponse(lastResult, customerAri));
+    } catch (graphError) {
+      setAdvisoryContext({
+        available: false,
+        linkedWorkItems: [],
+        unavailableReason: getErrorMessage(graphError),
+      });
+    } finally {
+      setAdvisoryLoading(false);
+    }
+  }, []);
+
+  const loadProjectOverview = useCallback(async () => {
+    setProjectOverviewLoading(true);
+    setProjectOverviewError('');
+    try {
+      const result = await withTimeout(
+        invoke('getCallbackData'),
+        INVOCATION_TIMEOUT_MS,
+        'Timed out while loading project-wide callback overview.'
+      );
+      if (!result || result.error) {
+        throw new Error(result?.error || 'Could not load project-wide callback overview.');
+      }
+      setProjectOverviewData(result);
+    } catch (overviewError) {
+      setProjectOverviewError(getErrorMessage(overviewError));
+    } finally {
+      setProjectOverviewLoading(false);
+    }
+  }, []);
+
+  const loadWorkflowRecord = useCallback(async (issueId) => {
+    if (!issueId) {
+      setWorkflowLookup({ loaded: true, record: null, auditHistory: [], error: '' });
+      return;
+    }
+    try {
+      const result = await withTimeout(
+        invoke('getCallbackWorkflowRecord', { customerIssueId: String(issueId) }),
+        INVOCATION_TIMEOUT_MS,
+        'Timed out while loading callback workflow status.'
+      );
+      if (result?.error === WORKFLOW_RECORD_MISSING) {
+        setWorkflowLookup({ loaded: true, record: null, auditHistory: [], error: '' });
+        return;
+      }
+      if (!result || result.error) {
+        setWorkflowLookup({
+          loaded: false,
+          record: null,
+          auditHistory: [],
+          error: result?.error || 'Could not load callback workflow record.',
+        });
+        return;
+      }
+      setWorkflowLookup({
+        loaded: true,
+        record: result.record || null,
+        auditHistory: Array.isArray(result.auditHistory) ? result.auditHistory : [],
+        error: '',
+      });
+      if (result.record?.draftContent) {
+        setDraftInput(result.record.draftContent);
+      }
+    } catch (workflowError) {
+      setWorkflowLookup({
+        loaded: false,
+        record: null,
+        auditHistory: [],
+        error: getErrorMessage(workflowError),
+      });
     }
   }, []);
 
@@ -115,6 +262,8 @@ const IssuePanelApp = () => {
     let mounted = true;
     const initialize = async () => {
       let issueKey = '';
+      let issueId = '';
+      let cloudId = '';
       try {
         const context = await withTimeout(
           view.getContext(),
@@ -122,17 +271,23 @@ const IssuePanelApp = () => {
           'Timed out while reading the Jira issue context.'
         );
         issueKey = context?.extension?.issue?.key || '';
+        issueId = context?.extension?.issue?.id ? String(context.extension.issue.id) : '';
+        cloudId = extractCloudIdFromContext(context) || '';
       } catch (contextError) {
         setIssueContextError(getErrorMessage(contextError));
       }
 
       if (!mounted) return;
       issueContextKey.current = issueKey;
+      issueContextId.current = issueId;
+      cloudIdRef.current = cloudId;
       setCurrentIssueKey(issueKey);
 
       await Promise.all([
         loadData(),
         issueKey ? loadIssueEvidence(issueKey) : Promise.resolve(),
+        issueId ? loadWorkflowRecord(issueId) : Promise.resolve(),
+        cloudId && issueId ? loadAdvisoryContext(cloudId, issueId) : Promise.resolve(),
       ]);
     };
 
@@ -140,13 +295,19 @@ const IssuePanelApp = () => {
     return () => {
       mounted = false;
     };
-  }, [loadData, loadIssueEvidence]);
+  }, [loadAdvisoryContext, loadData, loadIssueEvidence, loadWorkflowRecord]);
 
   const refreshData = async () => {
     await Promise.all([
       loadData(),
       currentIssueKey
         ? loadIssueEvidence(currentIssueKey)
+        : Promise.resolve(),
+      issueContextId.current
+        ? loadWorkflowRecord(issueContextId.current)
+        : Promise.resolve(),
+      cloudIdRef.current && issueContextId.current
+        ? loadAdvisoryContext(cloudIdRef.current, issueContextId.current)
         : Promise.resolve(),
     ]);
   };
@@ -503,12 +664,48 @@ const IssuePanelApp = () => {
     </SectionMessage>
   );
 
+  const runIssueCallbackMutation = async (operation, resolverName, payload, successMessage) => {
+    setCallbackBusy(true);
+    setCallbackError('');
+    setCallbackSuccess('');
+    try {
+      const result = await withTimeout(
+        invoke(resolverName, payload),
+        INVOCATION_TIMEOUT_MS,
+        `Timed out while trying to ${operation}.`
+      );
+      assertCallbackMutationSucceeded(result, operation);
+      if (result.record?.draftContent) {
+        setDraftInput(result.record.draftContent);
+      }
+      if (resolverName === 'recordCallbackContact') {
+        setContactNote('');
+      }
+      if (resolverName === 'recordCallbackResolution') {
+        setResolutionNote('');
+      }
+      await Promise.all([
+        loadData(),
+        issueContextId.current ? loadWorkflowRecord(issueContextId.current) : Promise.resolve(),
+      ]);
+      setCallbackSuccess(successMessage);
+    } catch (mutationError) {
+      setCallbackError(getErrorMessage(mutationError));
+      await Promise.all([
+        loadData(),
+        issueContextId.current ? loadWorkflowRecord(issueContextId.current) : Promise.resolve(),
+      ]);
+    } finally {
+      setCallbackBusy(false);
+    }
+  };
+
   if (loading && !data) {
     return (
       <Stack space="space.200">
-        <Heading size="medium">Release Callbacks</Heading>
+        <Heading size="medium">Release Loop</Heading>
         <Spinner />
-        <Text>Loading Jira issues and release evidence...</Text>
+        <Text>Loading Jira issues, release evidence, and workflow state...</Text>
       </Stack>
     );
   }
@@ -516,7 +713,7 @@ const IssuePanelApp = () => {
   if (error && !data) {
     return (
       <Stack space="space.200">
-        <Heading size="medium">Release Callbacks</Heading>
+        <Heading size="medium">Release Loop</Heading>
         <SectionMessage appearance="error">
           <Text>{error}</Text>
         </SectionMessage>
@@ -525,22 +722,86 @@ const IssuePanelApp = () => {
     );
   }
 
-  const issues = data?.customerIssues || [];
-  const readyIssues = issues.filter((issue) => issue.verdict === 'Fix Released');
-  const notReadyIssues = issues.filter((issue) => issue.verdict !== 'Fix Released');
+  const currentRecord = findCurrentIssueRecord(data, currentIssueKey);
+  const currentCustomerIssue = currentRecord?.customerIssue || null;
+  const currentProjectIssue = currentRecord?.projectIssue || null;
+  const { readyIssues, notReadyIssues } = partitionProjectOverviewIssues(
+    projectOverviewData || data
+  );
+  const isConfirmedEngineeringFix = currentProjectIssue?.designation === 'engineering-fix';
+  const verdictInfo = currentCustomerIssue
+    ? getVerdictPresentation(currentCustomerIssue.verdict)
+    : isConfirmedEngineeringFix
+      ? { label: 'Engineering fix', appearance: 'success', sectionAppearance: 'information' }
+      : getVerdictPresentation('Unverified');
+  const workflow = workflowLookup.record;
+  const evidenceWarning = currentCustomerIssue
+    ? getCallbackEvidenceWarning(currentCustomerIssue, workflow, workflowLookup.auditHistory)
+    : '';
+  const actionAvailability = currentCustomerIssue
+    ? getCallbackActionAvailability({
+      issue: currentCustomerIssue,
+      workflow,
+      workflowLoaded: workflowLookup.loaded,
+      workflowError: workflowLookup.error,
+      canManage: canManageCompletion,
+      busy: callbackBusy,
+    })
+    : {
+      canCreate: false,
+      canPrepareDraft: false,
+      canApprove: false,
+      canRecordContact: false,
+      canRecordResolution: false,
+    };
+  const unsavedDraft = hasUnsavedCallbackDraft(workflow, draftInput);
+  const outstandingItems = getOutstandingVerificationItems({
+    issueKey: currentIssueKey,
+    customerIssue: currentCustomerIssue,
+    projectIssue: currentProjectIssue,
+    workflow,
+    advisoryContext,
+    evidenceWarning,
+  });
+  const displayTitle = currentCustomerIssue?.summary
+    || currentProjectIssue?.summary
+    || issueEvidence?.summary
+    || 'Summary unavailable';
+  const displayStatus = currentCustomerIssue?.status
+    || issueEvidence?.status
+    || 'Unknown';
+  const confirmedFixes = (currentCustomerIssue?.fixes || []).filter((fix) => fix.confirmed);
 
   return (
     <Stack space="space.300">
-      <Heading size="large">Release Callbacks</Heading>
-      <Text>
-        Confirm which linked engineering issues actually fix each customer issue.
-        Only confirmed fixes with successful completion evidence and a released
-        Fix Version qualify for follow-up.
-      </Text>
-      <SectionMessage appearance="warning">
-        <Text>{data?.disclaimer}</Text>
-      </SectionMessage>
+      <Inline spread="space-between" alignBlock="center">
+        <Stack space="space.050">
+          <Inline space="space.100" alignBlock="center">
+            <Heading size="medium">
+              {currentIssueKey ? `${currentIssueKey}: ${displayTitle}` : 'Release Loop'}
+            </Heading>
+          </Inline>
+          <Inline space="space.100" alignBlock="center">
+            <Lozenge appearance="default">{displayStatus}</Lozenge>
+            {currentCustomerIssue ? (
+              <Lozenge appearance="inprogress">Customer-reported</Lozenge>
+            ) : isConfirmedEngineeringFix ? (
+              <Lozenge appearance="success">Engineering fix (human-confirmed)</Lozenge>
+            ) : (
+              <Lozenge appearance="default">Unclassified</Lozenge>
+            )}
+          </Inline>
+        </Stack>
+        <Button onClick={() => refreshData()} isDisabled={loading}>
+          {loading ? 'Refreshing...' : 'Refresh'}
+        </Button>
+      </Inline>
 
+      {issueContextError && (
+        <SectionMessage appearance="error">
+          <Text>Could not read the current Jira issue context: {issueContextError}</Text>
+        </SectionMessage>
+      )}
       {error && (
         <SectionMessage appearance="error">
           <Text>{error}</Text>
@@ -571,197 +832,536 @@ const IssuePanelApp = () => {
           <Text>{classificationSuccess}</Text>
         </SectionMessage>
       )}
-
-      <Button onClick={() => refreshData()} isDisabled={loading}>
-        {loading ? 'Refreshing...' : 'Refresh'}
-      </Button>
-      {issueContextError && (
-        <SectionMessage appearance="error">
-          <Text>Could not read the current Jira issue context: {issueContextError}</Text>
+      {callbackError && (
+        <SectionMessage appearance={isCallbackEvidenceWarning(callbackError) ? 'warning' : 'error'}>
+          <Text>{callbackError}</Text>
         </SectionMessage>
       )}
-      {permissionStatus === 'denied' && (
-        <SectionMessage appearance="warning">
-          <Text>
-            Project administrator permission is required to approve or revoke completion evidence. Existing evidence remains viewable.
-          </Text>
-        </SectionMessage>
-      )}
-      {permissionStatus === 'unavailable' && (
-        <SectionMessage appearance="error">
-          <Text>
-            Project administrator permission could not be verified. Completion controls are disabled; refresh or contact a Jira administrator.
-          </Text>
+      {callbackSuccess && (
+        <SectionMessage appearance="success">
+          <Text>{callbackSuccess}</Text>
         </SectionMessage>
       )}
 
-      {currentIssueKey && (
-        <Stack space="space.200">
-          <Heading size="medium">Current issue evidence</Heading>
-          {issueEvidenceLoading && <Text>Loading evidence for {currentIssueKey}...</Text>}
-          {issueEvidenceError && (
-            <SectionMessage appearance="error">
-              <Text>{issueEvidenceError}</Text>
+      {/* Deterministic Release Verdict */}
+      <SectionMessage appearance={verdictInfo.sectionAppearance}>
+        <Stack space="space.100">
+          <Inline space="space.100" alignBlock="center">
+            <Text weight="bold">Release Verdict:</Text>
+            <Lozenge appearance={verdictInfo.appearance}>{verdictInfo.label}</Lozenge>
+          </Inline>
+          <Text>
+            {currentCustomerIssue
+              ? currentCustomerIssue.reason
+              : isConfirmedEngineeringFix
+                ? `${currentIssueKey} is a human-confirmed engineering fix. Open the linked customer-reported issue to inspect its release verdict and customer response workflow.`
+                : currentProjectIssue
+                  ? 'This issue is not yet designated as a customer-reported issue. Designate it below to evaluate release evidence.'
+                  : 'No customer-reported release evidence record is active for this issue.'}
+          </Text>
+          {currentCustomerIssue?.releasedVersions?.length > 0 && (
+            <Text>
+              Released Jira Fix Version{currentCustomerIssue.releasedVersions.length === 1 ? '' : 's'}:{' '}
+              {currentCustomerIssue.releasedVersions.join(', ')}
+            </Text>
+          )}
+        </Stack>
+      </SectionMessage>
+
+      {/* Jira Release vs Production Deployment Distinction */}
+      <SectionMessage appearance="warning">
+        <Stack space="space.050">
+          <Text weight="bold">Jira release status is not production deployment</Text>
+          <Text>
+            {data?.disclaimer || 'Jira Fix Version release status does not prove production deployment or customer receipt.'}
+          </Text>
+        </Stack>
+      </SectionMessage>
+
+      {/* Current Customer Issue Designation (never prompt to reclassify a confirmed engineering fix) */}
+      {currentProjectIssue && !isConfirmedEngineeringFix && (
+        <Box padding="space.150">
+          <Inline spread="space-between" alignBlock="center">
+            <Stack space="space.050">
+              <Text weight="bold">Customer Issue Classification</Text>
+              <Text>
+                Release Loop classification: {currentProjectIssue.designation === 'customer-reported'
+                  ? 'Customer-reported'
+                  : 'Unclassified'}
+              </Text>
+            </Stack>
+            <Button
+              isDisabled={!canManageCompletion || loading || classificationUpdating !== ''}
+              onClick={() => updateCustomerDesignation(currentProjectIssue)}
+            >
+              {classificationUpdating === currentProjectIssue.key
+                ? 'Saving...'
+                : currentProjectIssue.designation === 'customer-reported'
+                  ? 'Remove customer-reported'
+                  : 'Mark as customer-reported'}
+            </Button>
+          </Inline>
+        </Box>
+      )}
+
+      {/* Confirmed Fixes, Jira Status, Fix Versions, and Completion Attestations */}
+      {currentCustomerIssue ? (
+        <Stack space="space.150">
+          <Heading size="small">Confirmed Fixes &amp; Linked Engineering Issues</Heading>
+          {currentCustomerIssue.fixes.length === 0 ? (
+            <Text>No linked engineering issues are available to review.</Text>
+          ) : (
+            currentCustomerIssue.fixes.map((fix) => {
+              const actionKey = `${currentCustomerIssue.key}:${fix.key}`;
+              const attestationStatus = fix.completionAttestationStatus || 'missing';
+              const attestationInfo = getAttestationPresentation(attestationStatus);
+              const completionControlState = getCompletionControlState({
+                confirmed: fix.confirmed,
+                status: attestationStatus,
+                canManage: canManageCompletion,
+                permissionStatus,
+              });
+              const isCompletionUpdating = completionUpdating[actionKey] === true;
+              return (
+                <Box key={fix.key} padding="space.150">
+                  <Stack space="space.100">
+                    <Inline space="space.100" alignBlock="center">
+                      <Text weight="bold">{fix.key}: {fix.summary}</Text>
+                      <Lozenge appearance={fix.confirmed ? 'success' : 'default'}>
+                        {fix.confirmed ? 'Confirmed fix' : 'Unconfirmed'}
+                      </Lozenge>
+                      {fix.confirmed && (
+                        <Lozenge appearance={attestationInfo.appearance}>
+                          {attestationInfo.label}
+                        </Lozenge>
+                      )}
+                    </Inline>
+                    <Text>
+                      Classification: {fix.confirmed
+                        ? 'Engineering fix (human-confirmed for this customer issue)'
+                        : 'Unclassified linked issue; not confirmed as a fix'}
+                    </Text>
+                    {fix.error ? (
+                      <SectionMessage appearance="error">
+                        <Text>{fix.error}</Text>
+                      </SectionMessage>
+                    ) : (
+                      <>
+                        {fix.status === 'Unavailable' ? (
+                          <Text>Status unavailable: {fix.statusUnavailableReason || 'Jira did not return a status name.'}</Text>
+                        ) : (
+                          <Text>Jira status: {fix.status} · Resolution: {fix.resolution || 'Not set'}</Text>
+                        )}
+                        <Text>
+                          Fix Versions: {fix.fixVersions.length
+                            ? fix.fixVersions.map((version) =>
+                              `${version.name} (${version.released ? 'Released' : 'Unreleased'})`
+                            ).join(', ')
+                            : 'None assigned'}
+                        </Text>
+                      </>
+                    )}
+                    {completionControlState.showSection && (
+                      <Stack space="space.100">
+                        {fix.completionEvidenceReference && (
+                          <Text>Evidence reference: {fix.completionEvidenceReference}</Text>
+                        )}
+                        {fix.completionEvidenceExplanation && (
+                          <Text>Evidence explanation: {fix.completionEvidenceExplanation}</Text>
+                        )}
+                        {fix.completionApprovedBy && (
+                          <Text>
+                            Approved by account {fix.completionApprovedBy}
+                            {fix.completionApprovedAt
+                              ? ` on ${new Date(fix.completionApprovedAt).toLocaleString()}`
+                              : ''}
+                          </Text>
+                        )}
+                        {fix.completionRevocationReason && (
+                          <Text>Revocation reason: {fix.completionRevocationReason}</Text>
+                        )}
+                        {completionControlState.showControls && (
+                          <Stack space="space.100">
+                            <Label labelFor={`completion-reference-${actionKey}`}>
+                              Evidence reference (optional if explanation is provided)
+                            </Label>
+                            <Textfield
+                              id={`completion-reference-${actionKey}`}
+                              name={`completion-reference-${actionKey}`}
+                              value={completionInputs[actionKey]?.evidenceReference || ''}
+                              onChange={(event) =>
+                                updateCompletionInput(
+                                  actionKey,
+                                  'evidenceReference',
+                                  event.target.value || ''
+                                )
+                              }
+                            />
+                            <Label labelFor={`completion-explanation-${actionKey}`}>
+                              Evidence explanation (optional if reference is provided)
+                            </Label>
+                            <TextArea
+                              id={`completion-explanation-${actionKey}`}
+                              name={`completion-explanation-${actionKey}`}
+                              value={completionInputs[actionKey]?.evidenceExplanation || ''}
+                              onChange={(event) =>
+                                updateCompletionInput(
+                                  actionKey,
+                                  'evidenceExplanation',
+                                  event.target.value || ''
+                                )
+                              }
+                            />
+                            <ButtonGroup>
+                              <Button
+                                appearance="primary"
+                                isDisabled={isCompletionUpdating || loading}
+                                onClick={() => updateCompletionAttestation(currentCustomerIssue, fix)}
+                              >
+                                {isCompletionUpdating
+                                  ? 'Saving...'
+                                  : attestationStatus === 'active'
+                                    ? 'Update completion evidence'
+                                    : attestationStatus === 'stale'
+                                      ? 'Re-attest successful completion'
+                                      : 'Confirm successful completion'}
+                              </Button>
+                            </ButtonGroup>
+                            {completionControlState.showRevoke && (
+                              <Stack space="space.100">
+                                <Label labelFor={`completion-revocation-reason-${actionKey}`}>
+                                  Revocation reason
+                                </Label>
+                                <TextArea
+                                  id={`completion-revocation-reason-${actionKey}`}
+                                  name={`completion-revocation-reason-${actionKey}`}
+                                  value={completionInputs[actionKey]?.revocationReason || ''}
+                                  onChange={(event) =>
+                                    updateCompletionInput(
+                                      actionKey,
+                                      'revocationReason',
+                                      event.target.value || ''
+                                    )
+                                  }
+                                />
+                                <Button
+                                  appearance="danger"
+                                  isDisabled={isCompletionUpdating || loading}
+                                  onClick={() => updateCompletionAttestation(currentCustomerIssue, fix, true)}
+                                >
+                                  {isCompletionUpdating ? 'Saving...' : 'Revoke completion approval'}
+                                </Button>
+                              </Stack>
+                            )}
+                          </Stack>
+                        )}
+                        {completionControlState.unavailableReason && (
+                          <SectionMessage
+                            appearance={permissionStatus === 'unavailable' ||
+                              canManageCompletion ? 'error' : 'warning'}
+                          >
+                            <Text>{completionControlState.unavailableReason}</Text>
+                          </SectionMessage>
+                        )}
+                      </Stack>
+                    )}
+                    <Button
+                      appearance={fix.confirmed ? 'subtle' : 'default'}
+                      isDisabled={updating === actionKey || isCompletionUpdating || loading}
+                      onClick={() => updateConfirmation(currentCustomerIssue, fix)}
+                    >
+                      {updating === actionKey
+                        ? 'Saving...'
+                        : fix.confirmed
+                          ? 'Unconfirm as a fix'
+                          : 'Confirm as an actual fix'}
+                    </Button>
+                  </Stack>
+                </Box>
+              );
+            })
+          )}
+        </Stack>
+      ) : (
+        currentIssueKey && (
+          <Stack space="space.200">
+            <Heading size="small">Current issue evidence</Heading>
+            {issueEvidenceLoading && <Text>Loading evidence for {currentIssueKey}...</Text>}
+            {issueEvidenceError && (
+              <SectionMessage appearance="error">
+                <Text>{issueEvidenceError}</Text>
+              </SectionMessage>
+            )}
+            {issueEvidence && (
+              <>
+                <Text>
+                  Status: {issueEvidence.status || 'Unknown'} · Resolution: {issueEvidence.resolution || 'Not resolved'}
+                </Text>
+                {issueEvidence.linkedIssues.length === 0 ? (
+                  <Text>No linked Jira issues found.</Text>
+                ) : (
+                  issueEvidence.linkedIssues.map((linked) => (
+                    <Box key={linked.key} padding="space.100">
+                      <Stack space="space.050">
+                        <Text weight="bold">{linked.key}: {linked.summary}</Text>
+                        {linked.error ? (
+                          <SectionMessage appearance="error">
+                            <Text>{linked.error}</Text>
+                          </SectionMessage>
+                        ) : linked.status === 'Unavailable' || !linked.status ? (
+                          <Text>Status unavailable: {linked.statusUnavailableReason || 'Jira did not return a status name.'}</Text>
+                        ) : (
+                          <Text>Status: {linked.status} · Resolution: {linked.resolution || 'Not resolved'}</Text>
+                        )}
+                      </Stack>
+                    </Box>
+                  ))
+                )}
+              </>
+            )}
+          </Stack>
+        )
+      )}
+
+      {/* Teamwork Graph Advisory Context */}
+      <Stack space="space.100">
+        <Inline space="space.100" alignBlock="center">
+          <Heading size="small">Teamwork Graph Context</Heading>
+          <Lozenge appearance="default">Advisory only</Lozenge>
+          {advisoryLoading ? (
+            <Lozenge appearance="inprogress">Loading</Lozenge>
+          ) : advisoryContext?.available ? (
+            <Lozenge appearance="success">Available</Lozenge>
+          ) : (
+            <Lozenge appearance="moved">Unavailable</Lozenge>
+          )}
+        </Inline>
+        {advisoryLoading ? (
+          <Text>Loading linked work items from Teamwork Graph...</Text>
+        ) : advisoryContext?.available ? (
+          <Stack space="space.050">
+            <Text>
+              Linked work items from Teamwork Graph ({advisoryContext.linkedWorkItems.length}):
+            </Text>
+            {advisoryContext.linkedWorkItems.map((item) => (
+              <Text key={item.id}>
+                {item.key || item.id}: {item.summary || 'Summary unavailable'}{item.status ? ` (${item.status})` : ''}
+              </Text>
+            ))}
+          </Stack>
+        ) : (
+          <Text>
+            {advisoryContext?.unavailableReason || 'No Teamwork Graph context available for this issue.'}
+          </Text>
+        )}
+      </Stack>
+
+      {/* Missing Customer Information & Outstanding Verification */}
+      <Stack space="space.100">
+        <Heading size="small">Outstanding Verification &amp; Missing Information</Heading>
+        {outstandingItems.map((item, index) => (
+          <Text key={`outstanding-${index}`}>• {item}</Text>
+        ))}
+      </Stack>
+
+      {/* Customer Response Draft & Human Approval */}
+      {currentCustomerIssue && (
+        <Stack space="space.150">
+          <Inline space="space.100" alignBlock="center">
+            <Heading size="small">Customer Response Draft &amp; Human Review</Heading>
+            {workflow?.lifecycleStage && (
+              <Lozenge appearance={workflow.lifecycleStage === 'Approved' ? 'success' : 'inprogress'}>
+                {workflow.lifecycleStage}
+              </Lozenge>
+            )}
+          </Inline>
+          {workflowLookup.error && (
+            <SectionMessage appearance="warning">
+              <Text>Workflow record unavailable: {workflowLookup.error}</Text>
             </SectionMessage>
           )}
-          {issueEvidence && (
-            <>
-              <SectionMessage appearance="information">
-                <Text>Customer issue: {issueEvidence.issueKey}</Text>
-              </SectionMessage>
-              <Text weight="bold">{issueEvidence.summary || 'Summary unavailable'}</Text>
-              <Text>Status: {issueEvidence.status || 'Unknown'}</Text>
-              <Text weight="bold">Customer issue resolution:</Text>
-              <Text>{issueEvidence.resolution || 'Not resolved'}</Text>
-              <Text weight="bold">Customer issue Fix Versions:</Text>
-              {issueEvidence.fixVersions?.length
-                ? issueEvidence.fixVersions.map((version, index) => (
-                  <Text key={`${version.name}-${index}`}>
-                    {version.name}: {version.released ? 'Released' : 'Unreleased'}
-                  </Text>
-                ))
-                : <Text>No Fix Version assigned.</Text>}
+          {evidenceWarning && (
+            <SectionMessage appearance="warning">
+              <Text>{evidenceWarning}</Text>
+            </SectionMessage>
+          )}
+          <Text>
+            Drafts are for human review only. No message is ever sent automatically by Release Loop.
+          </Text>
 
-              <Heading size="small">Linked Jira Issues</Heading>
-              {issueEvidence.linkedIssues.length === 0 ? (
-                <Text>No linked issues found.</Text>
-              ) : (
-                issueEvidence.linkedIssues.map((linked) => (
-                  <Box key={linked.key}>
-                    <Stack space="space.100">
-                      <Text weight="bold">{linked.key}: {linked.summary}</Text>
-                      {linked.error ? (
-                        <SectionMessage appearance="error">
-                          <Text>{linked.error}</Text>
-                        </SectionMessage>
-                      ) : null}
-                      {linked.status === 'Unavailable' || !linked.status ? (
-                        <Text>Status unavailable: {linked.statusUnavailableReason || 'Jira did not return a status name.'}</Text>
-                      ) : (
-                        <Text>Status: {linked.status}</Text>
-                      )}
-                      {!linked.error && (
-                        <>
-                          <Text>Resolution: {linked.resolution || 'Not resolved'}</Text>
-                          <Text weight="bold">Fix Versions:</Text>
-                          {linked.fixVersions?.length
-                            ? linked.fixVersions.map((version, index) => (
-                              <Text key={`${version.name}-${index}`}>
-                                {version.name}: {version.released ? 'Released' : 'Unreleased'}
-                              </Text>
-                            ))
-                            : <Text>No Fix Version assigned.</Text>}
-                        </>
-                      )}
-                    </Stack>
-                  </Box>
-                ))
+          {!workflow && actionAvailability.canCreate && (
+            <Button
+              appearance="primary"
+              isDisabled={callbackBusy}
+              onClick={() => runIssueCallbackMutation(
+                'create callback record',
+                'createCallback',
+                { customerIssueKey: currentCustomerIssue.key },
+                `Callback record created for ${currentCustomerIssue.key}.`
               )}
-              <SectionMessage appearance="warning">
-                <Text>
-                  Linked issues are candidates only. A human must confirm which
-                  issues actually fix the customer problem.
-                </Text>
-              </SectionMessage>
-            </>
+            >
+              {callbackBusy ? 'Saving...' : 'Create callback record'}
+            </Button>
+          )}
+
+          {workflow && (
+            <Stack space="space.100">
+              <Label labelFor="issue-panel-draft-content">
+                Customer response draft (Revision {workflow.draftRevision})
+              </Label>
+              <TextArea
+                id="issue-panel-draft-content"
+                name="issue-panel-draft-content"
+                value={draftInput}
+                onChange={(event) => {
+                  setDraftInput(event.target.value || '');
+                  setCallbackError('');
+                }}
+              />
+              <ButtonGroup>
+                <Button
+                  appearance="subtle"
+                  isDisabled={callbackBusy || !actionAvailability.canPrepareDraft}
+                  onClick={() => {
+                    setDraftInput(buildCustomerDraftSuggestion({
+                      verdict: currentCustomerIssue.verdict,
+                      customerIssue: currentCustomerIssue,
+                      releasedVersions: currentCustomerIssue.releasedVersions,
+                      confirmedFixes,
+                    }));
+                    setCallbackError('');
+                  }}
+                >
+                  Generate deterministic draft
+                </Button>
+                <Button
+                  isDisabled={callbackBusy || !actionAvailability.canPrepareDraft}
+                  onClick={() => runIssueCallbackMutation(
+                    'save draft',
+                    'prepareCallbackDraft',
+                    {
+                      customerIssueKey: currentCustomerIssue.key,
+                      draftContent: draftInput,
+                      expectedStateVersion: workflow.stateVersion,
+                    },
+                    `Draft saved for ${currentCustomerIssue.key}.`
+                  )}
+                >
+                  {workflow.lifecycleStage === 'Approved' ? 'Revise / Reject approval' : 'Save draft'}
+                </Button>
+                {actionAvailability.canApprove && (
+                  <Button
+                    appearance="primary"
+                    isDisabled={callbackBusy || unsavedDraft}
+                    onClick={() => runIssueCallbackMutation(
+                      'approve draft',
+                      'approveCallbackDraft',
+                      {
+                        customerIssueKey: currentCustomerIssue.key,
+                        expectedStateVersion: workflow.stateVersion,
+                      },
+                      `Draft approved for ${currentCustomerIssue.key}.`
+                    )}
+                  >
+                    Approve draft
+                  </Button>
+                )}
+              </ButtonGroup>
+
+              {unsavedDraft && (
+                <Text>Save the edited draft before approving.</Text>
+              )}
+
+              {actionAvailability.canRecordContact && (
+                <Stack space="space.100">
+                  <Label labelFor="issue-panel-contact-note">Customer contact note</Label>
+                  <Textfield
+                    id="issue-panel-contact-note"
+                    name="issue-panel-contact-note"
+                    value={contactNote}
+                    onChange={(event) => setContactNote(event.target.value || '')}
+                  />
+                  <Button
+                    isDisabled={callbackBusy}
+                    onClick={() => runIssueCallbackMutation(
+                      'record customer contact',
+                      'recordCallbackContact',
+                      {
+                        customerIssueKey: currentCustomerIssue.key,
+                        contactNote,
+                        expectedStateVersion: workflow.stateVersion,
+                      },
+                      `Customer contact recorded for ${currentCustomerIssue.key}.`
+                    )}
+                  >
+                    Record customer contact
+                  </Button>
+                </Stack>
+              )}
+
+              {actionAvailability.canRecordResolution && (
+                <Stack space="space.100">
+                  <Label labelFor="issue-panel-resolution-note">Customer resolution note</Label>
+                  <Textfield
+                    id="issue-panel-resolution-note"
+                    name="issue-panel-resolution-note"
+                    value={resolutionNote}
+                    onChange={(event) => setResolutionNote(event.target.value || '')}
+                  />
+                  <Button
+                    appearance="primary"
+                    isDisabled={callbackBusy}
+                    onClick={() => runIssueCallbackMutation(
+                      'record customer resolution',
+                      'recordCallbackResolution',
+                      {
+                        customerIssueKey: currentCustomerIssue.key,
+                        resolutionNote,
+                        expectedStateVersion: workflow.stateVersion,
+                      },
+                      `Customer resolution recorded for ${currentCustomerIssue.key}.`
+                    )}
+                  >
+                    Record customer resolution
+                  </Button>
+                </Stack>
+              )}
+            </Stack>
           )}
         </Stack>
       )}
 
-      <Heading size="medium">Issue Classification</Heading>
-      <Text>
-        Project administrators explicitly designate customer-reported issues.
-        Jira issue type and links do not establish that an issue is a customer
-        report or a confirmed engineering fix.
-      </Text>
-      {permissionStatus === 'denied' && (
-        <SectionMessage appearance="warning">
-          <Text>Only a project administrator can add or remove customer-reported designations. Existing designations remain visible.</Text>
-        </SectionMessage>
-      )}
-      {permissionStatus === 'unavailable' && (
-        <SectionMessage appearance="error">
-          <Text>Project administrator permission could not be verified. Customer issue classification changes are disabled.</Text>
-        </SectionMessage>
-      )}
-      {data?.legacyIssueTypes?.length > 0 && (
-        <SectionMessage appearance="warning">
-          <Text>
-            Existing issue-type classification settings are retained for compatibility
-            ({data.legacyIssueTypes.map((issueType) => issueType.name).join(', ')}),
-            but no longer determine which issues are customer-reported. No evidence
-            or audit history is deleted when designations change.
-          </Text>
-        </SectionMessage>
-      )}
-      {data?.projectIssues?.length ? (
-        <Stack space="space.100">
-          {data.projectIssues.map((issue) => {
-            const customerReported = issue.designation === 'customer-reported';
-            const designationLabel = customerReported
-              ? 'Customer-reported'
-              : issue.designation === 'engineering-fix'
-                ? 'Engineering fix (human-confirmed)'
-                : 'Unclassified';
-            return (
-              <Box key={issue.key}>
-                <Stack space="space.100">
-                  <Text>{issue.key}: {issue.summary}</Text>
-                  <Text>Jira issue type: {issue.issueType}</Text>
-                  <Text>Release Loop classification: {designationLabel}</Text>
-                  <Button
-                    isDisabled={
-                      !canManageCompletion ||
-                      loading ||
-                      classificationUpdating !== ''
-                    }
-                    onClick={() => updateCustomerDesignation(issue)}
-                  >
-                    {classificationUpdating === issue.key
-                      ? 'Saving designation...'
-                      : customerReported
-                        ? 'Remove customer-reported designation'
-                        : 'Mark as customer-reported'}
-                  </Button>
-                </Stack>
-              </Box>
-            );
-          })}
+      {/* Optional Project Summary Toggle (loads full project callback overview on demand) */}
+      <Button
+        appearance="subtle"
+        onClick={() => {
+          const next = !showOtherIssues;
+          setShowOtherIssues(next);
+          if (next && !projectOverviewData && !projectOverviewLoading) {
+            void loadProjectOverview();
+          }
+        }}
+      >
+        {showOtherIssues ? 'Hide project-wide callback overview' : 'Show project-wide callback overview'}
+      </Button>
+      {showOtherIssues && (
+        <Stack space="space.200">
+          {projectOverviewLoading && <Text>Loading project-wide callback overview...</Text>}
+          {projectOverviewError && (
+            <SectionMessage appearance="error">
+              <Text>{projectOverviewError}</Text>
+            </SectionMessage>
+          )}
+          <Heading size="medium">Ready for Customer Follow-up ({readyIssues.length})</Heading>
+          {readyIssues.length
+            ? readyIssues.map((issue) => renderIssue(issue, true))
+            : <Text>No customer issues currently meet the Fix Released criteria.</Text>}
+          <Heading size="medium">Not Ready / Needs Attention ({notReadyIssues.length})</Heading>
+          {notReadyIssues.length
+            ? notReadyIssues.map((issue) => renderIssue(issue, false))
+            : <Text>No issues need attention.</Text>}
         </Stack>
-      ) : (
-        <Text>No accessible Jira issues were found for classification.</Text>
       )}
-      {data?.classificationRequired && (
-        <SectionMessage appearance="information">
-          <Text>
-            No customer issues are designated yet. Mark customer-reported issues
-            above; other issues will remain unclassified unless a support user
-            explicitly confirms them as fixes.
-          </Text>
-        </SectionMessage>
-      )}
-
-      <Heading size="medium">Released Versions</Heading>
-      {data?.releasedVersions?.length ? (
-        data.releasedVersions.map((version) => (
-          <SectionMessage key={version.id} appearance="success">
-            <Text>Version: {version.name}</Text>
-            <Text>Release date: {version.releaseDate || 'Not specified'}</Text>
-          </SectionMessage>
-        ))
-      ) : (
-        <Text>No released versions found in this project.</Text>
-      )}
-
-      <Heading size="medium">Ready for Customer Follow-up</Heading>
-      {readyIssues.length
-        ? readyIssues.map((issue) => renderIssue(issue, true))
-        : <Text>No customer issues currently meet the Fix Released criteria.</Text>}
-
-      <Heading size="medium">Not Ready / Needs Attention</Heading>
-      {notReadyIssues.length
-        ? notReadyIssues.map((issue) => renderIssue(issue, false))
-        : <Text>No issues need attention.</Text>}
     </Stack>
   );
 };

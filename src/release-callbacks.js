@@ -77,6 +77,64 @@ export const EVIDENCE_EVENT_TYPES = Object.freeze([
 const getErrorMessage = (error) =>
   error instanceof Error ? error.message : String(error);
 
+const sqlErrorContextMap = new WeakMap();
+const MIGRATION_RECOVERY_COOLDOWN_MS = 60_000;
+let lastMigrationRecoveryAttemptMs = 0;
+
+function sanitizeSqlDiagnosticText(value) {
+  if (typeof value !== 'string') return undefined;
+  return value.replace(/'[^']*'/g, "'[redacted]'").slice(0, 300);
+}
+
+async function triggerSchemaMigrationRecoveryIfNeeded(error) {
+  const diagnostic = error?.cause || error;
+  if (diagnostic?.code !== 'SQL_EXECUTION_ERROR') return;
+  const now = Date.now();
+  if (now - lastMigrationRecoveryAttemptMs < MIGRATION_RECOVERY_COOLDOWN_MS) return;
+  lastMigrationRecoveryAttemptMs = now;
+  try {
+    const { enqueueEvidenceSchemaMigration } = await import('./release-evidence-schema.js');
+    const jobId = await enqueueEvidenceSchemaMigration();
+    console.info('Enqueued Release Loop SQL migration recovery from SQL_EXECUTION_ERROR.', { jobId });
+  } catch (enqueueError) {
+    console.warn(
+      'Could not enqueue Release Loop SQL migration recovery:',
+      sanitizeSqlDiagnosticText(getErrorMessage(enqueueError))
+    );
+  }
+}
+
+async function runSqlWithContext(operation, table, fn) {
+  try {
+    return await fn();
+  } catch (error) {
+    if (error && (typeof error === 'object' || typeof error === 'function')) {
+      sqlErrorContextMap.set(error, { operation, table });
+    }
+    throw error;
+  }
+}
+
+function safeSqlErrorDetails(error) {
+  const sqlContext = error && (typeof error === 'object' || typeof error === 'function')
+    ? sqlErrorContextMap.get(error)
+    : undefined;
+  const diagnostic = error?.cause || error;
+  return {
+    operation: sqlContext?.operation,
+    table: sqlContext?.table,
+    message: sanitizeSqlDiagnosticText(getErrorMessage(error)),
+    code: typeof diagnostic?.code === 'string' ? diagnostic.code : undefined,
+    status: Number.isInteger(diagnostic?.responseDetails?.status)
+      ? diagnostic.responseDetails.status
+      : undefined,
+    traceId: typeof diagnostic?.responseDetails?.traceId === 'string'
+      ? diagnostic.responseDetails.traceId
+      : undefined,
+    debug: sanitizeSqlDiagnosticText(diagnostic?.context?.debug),
+  };
+}
+
 function requireKeySegment(value, name) {
   const segment = typeof value === 'string' || typeof value === 'number'
     ? String(value).trim()
@@ -263,14 +321,16 @@ function stateFromSqlRow(row) {
 }
 
 async function readSqlEvidenceState(projectKey, customerIssueId, fixIssueId) {
-  const result = await sql.prepare(
-    `SELECT schema_version, project_key, customer_issue_id, fix_issue_id,
-      confirmed, confirmation_epoch_id, completion_epoch_id,
-      completion_approval_event_id, completion_approval_event_key,
-      latest_event_key, state_version, updated_at_ms, legacy_seeded
-    FROM ${EVIDENCE_STATE_TABLE}
-    WHERE project_key = ? AND customer_issue_id = ? AND fix_issue_id = ?`
-  ).bindParams(projectKey, customerIssueId, fixIssueId).execute();
+  const result = await runSqlWithContext('readSqlEvidenceState', EVIDENCE_STATE_TABLE, () =>
+    sql.prepare(
+      `SELECT schema_version, project_key, customer_issue_id, fix_issue_id,
+        confirmed, confirmation_epoch_id, completion_epoch_id,
+        completion_approval_event_id, completion_approval_event_key,
+        latest_event_key, state_version, updated_at_ms, legacy_seeded
+      FROM ${EVIDENCE_STATE_TABLE}
+      WHERE project_key = ? AND customer_issue_id = ? AND fix_issue_id = ?`
+    ).bindParams(projectKey, customerIssueId, fixIssueId).execute()
+  );
   const row = result?.rows?.[0];
   if (!row) return null;
 
@@ -283,29 +343,31 @@ async function readSqlEvidenceState(projectKey, customerIssueId, fixIssueId) {
 
 async function insertEvidenceStateIfAbsent(state) {
   const validatedState = validateEvidenceState(state);
-  await sql.prepare(
-    `INSERT INTO ${EVIDENCE_STATE_TABLE} (
-      project_key, customer_issue_id, fix_issue_id, schema_version, confirmed,
-      confirmation_epoch_id, completion_epoch_id, completion_approval_event_id,
-      completion_approval_event_key, latest_event_key, state_version,
-      updated_at_ms, legacy_seeded
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON DUPLICATE KEY UPDATE state_version = state_version`
-  ).bindParams(
-    validatedState.projectKey,
-    validatedState.customerIssueId,
-    validatedState.fixIssueId,
-    validatedState.schemaVersion,
-    validatedState.confirmed,
-    validatedState.confirmationEpochId,
-    validatedState.completionEpochId,
-    validatedState.completionApprovalEventId,
-    validatedState.completionApprovalEventKey,
-    validatedState.latestEventKey,
-    validatedState.version,
-    validatedState.updatedAtMs,
-    validatedState.legacySeeded === true
-  ).execute();
+  await runSqlWithContext('insertEvidenceStateIfAbsent', EVIDENCE_STATE_TABLE, () =>
+    sql.prepare(
+      `INSERT INTO ${EVIDENCE_STATE_TABLE} (
+        project_key, customer_issue_id, fix_issue_id, schema_version, confirmed,
+        confirmation_epoch_id, completion_epoch_id, completion_approval_event_id,
+        completion_approval_event_key, latest_event_key, state_version,
+        updated_at_ms, legacy_seeded
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE state_version = state_version`
+    ).bindParams(
+      validatedState.projectKey,
+      validatedState.customerIssueId,
+      validatedState.fixIssueId,
+      validatedState.schemaVersion,
+      validatedState.confirmed,
+      validatedState.confirmationEpochId,
+      validatedState.completionEpochId,
+      validatedState.completionApprovalEventId,
+      validatedState.completionApprovalEventKey,
+      validatedState.latestEventKey,
+      validatedState.version,
+      validatedState.updatedAtMs,
+      validatedState.legacySeeded === true
+    ).execute()
+  );
 }
 
 async function insertLegacyEvidenceState(state) {
@@ -424,14 +486,18 @@ async function readEvidenceStatesForCustomerIssues(projectKey, customerIssueIds)
     const batch = normalizedIds.slice(index, index + 100);
     if (batch.length === 0) continue;
     const placeholders = batch.map(() => '?').join(', ');
-    const result = await sql.prepare(
-      `SELECT schema_version, project_key, customer_issue_id, fix_issue_id,
-        confirmed, confirmation_epoch_id, completion_epoch_id,
-        completion_approval_event_id, completion_approval_event_key,
-        latest_event_key, state_version, updated_at_ms, legacy_seeded
-      FROM ${EVIDENCE_STATE_TABLE}
-      WHERE project_key = ? AND customer_issue_id IN (${placeholders})`
-    ).bindParams(normalizedProjectKey, ...batch).execute();
+    const result = await runSqlWithContext(
+      'listSqlEvidenceStatesForCustomerIssues',
+      EVIDENCE_STATE_TABLE,
+      () => sql.prepare(
+        `SELECT schema_version, project_key, customer_issue_id, fix_issue_id,
+          confirmed, confirmation_epoch_id, completion_epoch_id,
+          completion_approval_event_id, completion_approval_event_key,
+          latest_event_key, state_version, updated_at_ms, legacy_seeded
+        FROM ${EVIDENCE_STATE_TABLE}
+        WHERE project_key = ? AND customer_issue_id IN (${placeholders})`
+      ).bindParams(normalizedProjectKey, ...batch).execute()
+    );
     if (!Array.isArray(result?.rows)) {
       throw new Error('Evidence state query returned an unexpected response.');
     }
@@ -1214,28 +1280,30 @@ async function eventIsInCommittedChain(state, targetEventKey) {
 }
 
 async function compareAndSetEvidenceState(currentState, nextState, eventKey) {
-  const result = await sql.prepare(
-    `UPDATE ${EVIDENCE_STATE_TABLE}
-    SET confirmed = ?, confirmation_epoch_id = ?, completion_epoch_id = ?,
-      completion_approval_event_id = ?, completion_approval_event_key = ?,
-      latest_event_key = ?, state_version = state_version + 1,
-      updated_at_ms = ?, legacy_seeded = ?
-    WHERE project_key = ? AND customer_issue_id = ? AND fix_issue_id = ?
-      AND state_version = ?`
-  ).bindParams(
-    nextState.confirmed,
-    nextState.confirmationEpochId,
-    nextState.completionEpochId,
-    nextState.completionApprovalEventId,
-    nextState.completionApprovalEventKey,
-    eventKey,
-    nextState.updatedAtMs,
-    nextState.legacySeeded === true,
-    currentState.projectKey,
-    currentState.customerIssueId,
-    currentState.fixIssueId,
-    currentState.version
-  ).execute();
+  const result = await runSqlWithContext('compareAndSetEvidenceState', EVIDENCE_STATE_TABLE, () =>
+    sql.prepare(
+      `UPDATE ${EVIDENCE_STATE_TABLE}
+      SET confirmed = ?, confirmation_epoch_id = ?, completion_epoch_id = ?,
+        completion_approval_event_id = ?, completion_approval_event_key = ?,
+        latest_event_key = ?, state_version = state_version + 1,
+        updated_at_ms = ?, legacy_seeded = ?
+      WHERE project_key = ? AND customer_issue_id = ? AND fix_issue_id = ?
+        AND state_version = ?`
+    ).bindParams(
+      nextState.confirmed,
+      nextState.confirmationEpochId,
+      nextState.completionEpochId,
+      nextState.completionApprovalEventId,
+      nextState.completionApprovalEventKey,
+      eventKey,
+      nextState.updatedAtMs,
+      nextState.legacySeeded === true,
+      currentState.projectKey,
+      currentState.customerIssueId,
+      currentState.fixIssueId,
+      currentState.version
+    ).execute()
+  );
   const affectedRows = result?.rows?.affectedRows;
   if (affectedRows === 1) return { committed: true, state: nextState };
   if (affectedRows === 0) return { committed: false, state: null };
@@ -1618,7 +1686,7 @@ export async function getCallbackDataForProject(
     };
   } catch (error) {
     const message = getErrorMessage(error);
-    console.error('Release Callbacks data load failed:', projectKey, message);
+    console.error('Release Callbacks data load failed:', projectKey, message, safeSqlErrorDetails(error));
     return { error: message };
   }
 }
@@ -1709,11 +1777,13 @@ function callbackRecordFromRow(row) {
 }
 
 async function readCallbackRecord(projectKey, customerIssueId) {
-  const result = await sql.prepare(
-    `SELECT ${CALLBACK_RECORD_COLUMNS}
-    FROM ${CALLBACK_TABLE}
-    WHERE project_key = ? AND customer_issue_id = ?`
-  ).bindParams(projectKey, customerIssueId).execute();
+  const result = await runSqlWithContext('readCallbackRecord', CALLBACK_TABLE, () =>
+    sql.prepare(
+      `SELECT ${CALLBACK_RECORD_COLUMNS}
+      FROM ${CALLBACK_TABLE}
+      WHERE project_key = ? AND customer_issue_id = ?`
+    ).bindParams(projectKey, customerIssueId).execute()
+  );
 
   if (!Array.isArray(result?.rows)) {
     throw new Error('Forge SQL returned an unexpected callback lookup response.');
@@ -1847,46 +1917,50 @@ function callbackSqlValues(record) {
 async function insertCallbackRecord(record) {
   const columns = CALLBACK_RECORD_COLUMNS.split(', ');
   const placeholders = columns.map(() => '?').join(', ');
-  return sql.prepare(
-    `INSERT INTO ${CALLBACK_TABLE} (${columns.join(', ')})
-    VALUES (${placeholders})`
-  ).bindParams(...callbackSqlValues(record)).execute();
+  return runSqlWithContext('insertCallbackRecord', CALLBACK_TABLE, () =>
+    sql.prepare(
+      `INSERT INTO ${CALLBACK_TABLE} (${columns.join(', ')})
+      VALUES (${placeholders})`
+    ).bindParams(...callbackSqlValues(record)).execute()
+  );
 }
 
 async function updateCallbackRecord(current, next) {
-  const result = await sql.prepare(
-    `UPDATE ${CALLBACK_TABLE}
-    SET lifecycle_stage = ?, readiness_state = ?, readiness_reason = ?,
-      evidence_fingerprint = ?, verdict = ?, draft_revision = ?,
-      priority_rank = ?, priority_reason = ?, updated_actor = ?,
-      updated_at_ms = ?, state_version = ?, latest_audit_event_key = ?,
-      draft_content = ?, approved_draft_revision = ?,
-      approved_evidence_fingerprint = ?, approved_draft_fingerprint = ?,
-      approval_actor = ?, approval_at_ms = ?
-    WHERE project_key = ? AND customer_issue_id = ? AND state_version = ?`
-  ).bindParams(
-    next.lifecycleStage,
-    next.readinessState,
-    next.readinessReason,
-    next.evidenceFingerprint,
-    next.verdict,
-    next.draftRevision,
-    next.priorityRank,
-    next.priorityReason,
-    next.updatedActor,
-    next.updatedAtMs,
-    String(parseCallbackVersion(next.stateVersion, 'stateVersion')),
-    next.latestAuditEventKey,
-    next.draftContent,
-    next.approvedDraftRevision,
-    next.approvedEvidenceFingerprint,
-    next.approvedDraftFingerprint,
-    next.approvalActor,
-    next.approvalAtMs,
-    current.projectKey,
-    current.customerIssueId,
-    String(parseCallbackVersion(current.stateVersion, 'stateVersion'))
-  ).execute();
+  const result = await runSqlWithContext('updateCallbackRecord', CALLBACK_TABLE, () =>
+    sql.prepare(
+      `UPDATE ${CALLBACK_TABLE}
+      SET lifecycle_stage = ?, readiness_state = ?, readiness_reason = ?,
+        evidence_fingerprint = ?, verdict = ?, draft_revision = ?,
+        priority_rank = ?, priority_reason = ?, updated_actor = ?,
+        updated_at_ms = ?, state_version = ?, latest_audit_event_key = ?,
+        draft_content = ?, approved_draft_revision = ?,
+        approved_evidence_fingerprint = ?, approved_draft_fingerprint = ?,
+        approval_actor = ?, approval_at_ms = ?
+      WHERE project_key = ? AND customer_issue_id = ? AND state_version = ?`
+    ).bindParams(
+      next.lifecycleStage,
+      next.readinessState,
+      next.readinessReason,
+      next.evidenceFingerprint,
+      next.verdict,
+      next.draftRevision,
+      next.priorityRank,
+      next.priorityReason,
+      next.updatedActor,
+      next.updatedAtMs,
+      String(parseCallbackVersion(next.stateVersion, 'stateVersion')),
+      next.latestAuditEventKey,
+      next.draftContent,
+      next.approvedDraftRevision,
+      next.approvedEvidenceFingerprint,
+      next.approvedDraftFingerprint,
+      next.approvalActor,
+      next.approvalAtMs,
+      current.projectKey,
+      current.customerIssueId,
+      String(parseCallbackVersion(current.stateVersion, 'stateVersion'))
+    ).execute()
+  );
   return result?.rows?.affectedRows;
 }
 
@@ -2177,7 +2251,8 @@ async function withCallbackWrite(request, operationName, operation) {
     return await operation({ projectKey, actorAccountId, payload: request.payload || {} });
   } catch (error) {
     const message = getErrorMessage(error);
-    console.error(`Release Callbacks ${operationName} failed:`, projectKey, message);
+    console.error(`Release Callbacks ${operationName} failed:`, projectKey, message, safeSqlErrorDetails(error));
+    await triggerSchemaMigrationRecoveryIfNeeded(error);
     return { error: message };
   }
 }
@@ -2509,7 +2584,8 @@ resolver.define('getCallbackWorkflowRecord', async ({ context, payload }) => {
     return { record, auditHistory };
   } catch (error) {
     const message = getErrorMessage(error);
-    console.error('Release Callbacks workflow record lookup failed:', projectKey, message);
+    console.error('Release Callbacks workflow record lookup failed:', projectKey, message, safeSqlErrorDetails(error));
+    await triggerSchemaMigrationRecoveryIfNeeded(error);
     return { error: message };
   }
 });
